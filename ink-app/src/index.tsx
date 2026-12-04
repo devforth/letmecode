@@ -15,7 +15,6 @@ import {
 import { reportAnonymousUsage } from "./reporting.js";
 import {
   estimateLimitFullValue,
-  isPartialUsagePairing,
   resolveMeasuredUsedPercent,
   selectLatestActiveLimitWindows,
   type LimitFullValueEstimate
@@ -67,6 +66,7 @@ const DETAIL_VIEWS: Array<{ id: DetailViewId; label: string }> = [
 const CONTROL_SECTIONS: ControlSectionId[] = ["provider", "view", "table"];
 
 const CODEX_CREDIT_COST_USD = 0.01;
+const PROVIDER_RESAMPLE_INTERVAL_MS = 10 * 60_000;
 const ACTIVE_LIMIT_WINDOW_COLOR = "#FFA500";
 
 const LIMIT_TABLE_HEADERS = ["Scope", "Plan", "Models", "Window", "Used", "Tokens", "Start", "End", "API eq.", "Full"] as const;
@@ -114,7 +114,6 @@ function App(props: {
   const [selectedModelRowIndex, setSelectedModelRowIndex] = useState<number | undefined>();
   const [selectedCopilotActionIndex, setSelectedCopilotActionIndex] = useState(0);
   const [copilotActionMessage, setCopilotActionMessage] = useState<string | undefined>();
-  const hasReportedAnonymousUsageRef = useRef(false);
 
   const sortedProviderStates = React.useMemo(() => sortProviderStatesByUsage(providerStates), [providerStates]);
   const selectedProviderIndex = Math.max(
@@ -138,42 +137,30 @@ function App(props: {
   useEffect(() => {
     let cancelled = false;
 
-    for (const provider of providers) {
-      void provider
-        .getStats(props.statsOptions)
-        .then((stats) => {
-          if (cancelled) {
-            return;
+    const sample = async () => {
+      const states = await Promise.all(
+        providers.map(async (provider) => {
+          const state = await loadProviderState(provider, props.statsOptions);
+          if (!cancelled) {
+            setProviderStates((current) => current.map((entry) => (entry.provider.id === provider.id ? state : entry)));
           }
-
-          setProviderStates((current) =>
-            current.map((entry) =>
-              entry.provider.id === provider.id
-                ? { provider, status: "ready", stats }
-                : entry
-            )
-          );
+          return state;
         })
-        .catch((error: unknown) => {
-          if (cancelled) {
-            return;
-          }
+      );
 
-          const message = error instanceof Error ? error.message : String(error);
-          setProviderStates((current) =>
-            current.map((entry) =>
-              entry.provider.id === provider.id
-                ? { provider, status: "error", errorMessage: message }
-                : entry
-            )
-          );
-        });
-    }
+      if (!cancelled && props.usageReportingEnabled) {
+        void reportAnonymousUsage(readyStats(states)).catch(() => {});
+      }
+    };
+
+    void sample();
+    const resampleInterval = setInterval(() => void sample(), PROVIDER_RESAMPLE_INTERVAL_MS);
 
     return () => {
       cancelled = true;
+      clearInterval(resampleInterval);
     };
-  }, [props.statsOptions, providers]);
+  }, [props.statsOptions, props.usageReportingEnabled, providers]);
 
   useEffect(() => {
     if (hasUserSelectedProvider || providerStates.some((state) => state.status === "loading")) {
@@ -187,25 +174,6 @@ function App(props: {
 
     setSelectedProviderId(topProvider.provider.id);
   }, [hasUserSelectedProvider, providerStates, sortedProviderStates]);
-
-  useEffect(() => {
-    if (
-      !props.usageReportingEnabled ||
-      hasReportedAnonymousUsageRef.current ||
-      providerStates.some((state) => state.status === "loading")
-    ) {
-      return;
-    }
-
-    hasReportedAnonymousUsageRef.current = true;
-    const readyStats = providerStates
-      .filter((state): state is Extract<ProviderLoadState, { status: "ready" }> => state.status === "ready")
-      .map((state) => state.stats);
-
-    void reportAnonymousUsage(readyStats).catch(() => {
-      // Anonymous usage reporting is best-effort and must never disturb the TUI.
-    });
-  }, [props.usageReportingEnabled, providerStates]);
 
   const clearSelectedTableRows = useCallback(() => {
     setSelectedLimitRowIndex(undefined);
@@ -1054,11 +1022,11 @@ function SelectionDetailsPanel(props: {
               label="Period"
               value={`${formatCompactLocalDateTime(row.startTimeUtcIso)} → ${formatCompactLocalDateTime(row.endTimeUtcIso)}`}
             />
-            {isPartialUsagePairing(row) ? (
+            {row.pairedUsageStartUtcIso ? (
               <DetailRow
                 label="Paired from"
-                value={formatCompactLocalDateTime(row.pairedUsageStartUtcIso ?? row.startTimeUtcIso)}
-                note="percentage restarted mid-window"
+                value={formatCompactLocalDateTime(row.pairedUsageStartUtcIso)}
+                note="previous sample"
               />
             ) : null}
             <DetailRow label="Input" value={formatInteger(row.totals.inputTokens)} />
@@ -1072,11 +1040,7 @@ function SelectionDetailsPanel(props: {
         <DetailRow
           label="Full value"
           value={formatLimitFullValueRange(row)}
-          note={
-            isPartialUsagePairing(row)
-              ? `approximate: this percentage restarted mid-window, usage paired from ${formatCompactLocalDateTime(row.pairedUsageStartUtcIso ?? row.startTimeUtcIso)}`
-              : "API equivalent cost extrapolated from the paired token/usage interval"
-          }
+          note="API equivalent cost extrapolated from the paired token/usage interval"
         />
       </DetailsPanelFrame>
     );
@@ -1253,16 +1217,13 @@ function limitFullValueUsd(totals: UsageTotals, usedPercent: number | null): Lim
   return estimateLimitFullValue(usedUsd, usedPercent);
 }
 
-// A window whose paired usage covers only part of its span is paired across an
-// only approximately known interval, so the figures it yields carry a "~".
 function formatLimitFullValueCompact(window: LimitWindowRow): string {
   const estimate = limitFullValueUsd(window.totals, resolveMeasuredUsedPercent(window));
   if (!estimate) {
     return "-";
   }
 
-  const value = formatUsdWhole(estimate.point);
-  return isPartialUsagePairing(window) ? `~${value}` : value;
+  return formatUsdWhole(estimate.point);
 }
 
 function formatLimitFullValueRange(window: LimitWindowRow): string {
@@ -1272,8 +1233,7 @@ function formatLimitFullValueRange(window: LimitWindowRow): string {
   }
 
   const low = formatUsd(estimate.low);
-  const range = Number.isFinite(estimate.high) ? `${low} – ${formatUsd(estimate.high)}` : `≥ ${low}`;
-  return isPartialUsagePairing(window) ? `~ ${range}` : range;
+  return Number.isFinite(estimate.high) ? `${low} – ${formatUsd(estimate.high)}` : `≥ ${low}`;
 }
 
 function formatUnitUsd(value: number): string {
@@ -1837,6 +1797,14 @@ export function main(argv: string[] = process.argv.slice(2)): void {
   }
 
   const statsOptions: ProviderStatsOptions = buildProviderStatsOptions(cliOptions);
+  if (cliOptions.report) {
+    void runReport(statsOptions, cliOptions.enableAnonymousUsageReporting).catch((error: unknown) => {
+      console.error(error);
+      process.exitCode = 1;
+    });
+    return;
+  }
+
   const restoreFullscreen = enterFullscreenMode(process.stdout);
   const disableMouse = enableMouseReporting(process.stdout);
   const exitHandler = () => {
@@ -1863,6 +1831,30 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     disableMouse();
     restoreFullscreen();
   });
+}
+
+async function runReport(statsOptions: ProviderStatsOptions, usageReportingEnabled: boolean): Promise<void> {
+  const states = await Promise.all(createProviders().map((provider) => loadProviderState(provider, statsOptions)));
+  if (usageReportingEnabled) {
+    await reportAnonymousUsage(readyStats(states));
+  }
+}
+
+async function loadProviderState(provider: UsageProviderBase, statsOptions: ProviderStatsOptions): Promise<ProviderLoadState> {
+  return provider.getStats(statsOptions).then(
+    (stats): ProviderLoadState => ({ provider, status: "ready", stats }),
+    (error: unknown): ProviderLoadState => ({
+      provider,
+      status: "error",
+      errorMessage: error instanceof Error ? error.message : String(error)
+    })
+  );
+}
+
+function readyStats(states: ProviderLoadState[]): ProviderStats[] {
+  return states
+    .filter((state): state is Extract<ProviderLoadState, { status: "ready" }> => state.status === "ready")
+    .map((state) => state.stats);
 }
 
 function enterFullscreenMode(stdout: NodeJS.WriteStream): () => void {

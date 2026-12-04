@@ -29,9 +29,12 @@ npx -y letmecode@latest -- --no-usage
 ```bash
 npx -y letmecode@latest -- --help
 npx -y letmecode@latest -- --log-to ./letmecode.log
+npx -y letmecode@latest -- --report
 ```
 
 `--log-to` records provider discovery details and raw usage parsing diagnostics so empty or unexpected windows are easier to debug.
+
+`--report` samples usage once, sends the anonymous usage summary and exits, for scheduled runs. The dashboard does the same every 10 minutes while it is open.
 
 ## Providers
 

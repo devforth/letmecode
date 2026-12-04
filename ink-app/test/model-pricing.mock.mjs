@@ -30,6 +30,7 @@ const prices = {
   "claude-opus-5": [5, 0.5, 6.25, 10, 25],
   "claude-fable-5": [10, 1, 12.5, 20, 50],
   "claude-fable-5-1": [10, 0.25, 12.5, 20, 50],
+  "claude-fable-5-2": [8, 0.8, 10, 16, 40],
   "claude-mythos-5": [10, 1, 12.5, 20, 50],
   "claude-mythos-5-1": [10, 0.25, 12.5, 20, 50],
   "claude-haiku-3-5": [0.8, 0.08, 1, 1.6, 4],

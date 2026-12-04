@@ -7,6 +7,7 @@ export type ParsedCliOptions = {
   verbose: boolean;
   logToPath?: string;
   enableAnonymousUsageReporting: boolean;
+  report: boolean;
 };
 
 export function parseCliOptions(argv: string[]): ParsedCliOptions {
@@ -14,6 +15,7 @@ export function parseCliOptions(argv: string[]): ParsedCliOptions {
   let verbose = false;
   let logToPath: string | undefined;
   let enableAnonymousUsageReporting = true;
+  let report = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index] ?? "";
@@ -52,9 +54,13 @@ export function parseCliOptions(argv: string[]): ParsedCliOptions {
     if (argument === "--no-usage") {
       enableAnonymousUsageReporting = false;
     }
+
+    if (argument === "--report") {
+      report = true;
+    }
   }
 
-  return { showHelp, verbose, logToPath, enableAnonymousUsageReporting };
+  return { showHelp, verbose, logToPath, enableAnonymousUsageReporting, report };
 }
 
 export function buildProviderStatsOptions(options: ParsedCliOptions): ProviderStatsOptions {
@@ -76,6 +82,7 @@ export function buildHelpText(): string {
     "  -v, --verbose      Show extra provider warnings",
     "  --log-to PATH      Write trace logs to PATH",
     "  --no-usage         Disable anonymous usage reporting",
+    "  --report           Sample usage once, send the anonymous usage report and exit",
     "",
     "Controls:",
     "  Up / Down          Select Provider, View, or table rows",
@@ -89,12 +96,12 @@ export function buildHelpText(): string {
     "Trace logging:",
     "  --log-to PATH writes Claude detection details,",
     "  session root selection, parsed session file summaries, aggregated usage selection,",
-    "  every candidate binary path check, the final found/not-found result,",
-    "  and the raw /usage command output plus live window matching details.",
+    "  the parsed plan usage limits and live window pairing details.",
     "",
     "Anonymous reporting:",
     "  Enabled by default. Use --no-usage to disable the best-effort",
-    "  anonymous usage summary upload."
+    "  anonymous usage summary upload. The dashboard re-samples usage",
+    "  and reports every 10 minutes while it is open."
   ].join("\n");
 }
 

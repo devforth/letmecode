@@ -18,18 +18,20 @@ async function withTempRoot(run) {
   }
 }
 
-test("parseCliOptions recognizes help, verbose, no-usage, and log destination flags", () => {
+test("parseCliOptions recognizes help, verbose, no-usage, report, and log destination flags", () => {
   assert.deepEqual(parseCliOptions(["-h", "-v", "--log-to", "trace.log"]), {
     showHelp: true,
     verbose: true,
     logToPath: "trace.log",
-    enableAnonymousUsageReporting: true
+    enableAnonymousUsageReporting: true,
+    report: false
   });
-  assert.deepEqual(parseCliOptions(["--help", "--log-to=trace.txt", "--no-usage"]), {
+  assert.deepEqual(parseCliOptions(["--help", "--log-to=trace.txt", "--no-usage", "--report"]), {
     showHelp: true,
     verbose: false,
     logToPath: "trace.txt",
-    enableAnonymousUsageReporting: false
+    enableAnonymousUsageReporting: false,
+    report: true
   });
 });
 
@@ -53,5 +55,6 @@ test("buildHelpText documents the help and trace flags", () => {
   assert.match(helpText, /-h, --help/);
   assert.match(helpText, /--log-to PATH/);
   assert.match(helpText, /--no-usage/);
+  assert.match(helpText, /--report/);
   assert.match(helpText, /Trace logging:/);
 });

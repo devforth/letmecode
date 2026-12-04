@@ -81,10 +81,34 @@ async function writeClaudeSessionAt(targetRoot, relativePath, lines) {
   await fs.writeFile(target, lines.join("\n"), "utf8");
 }
 
-async function writeClaudeCredentials(root, claudeAiOauth) {
-  const target = path.join(root, ".claude", ".credentials.json");
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.writeFile(target, JSON.stringify({ claudeAiOauth }, null, 2), "utf8");
+const claudeAccount = {
+  accountUuid: "account-1",
+  organizationUuid: "org-1",
+  emailAddress: "ivan@devforth.io",
+  organizationName: "Devforth",
+  organizationType: "claude_team",
+  organizationRateLimitTier: "default_claude_max_5x",
+  userRateLimitTier: null
+};
+
+async function writeClaudeAccount(root, overrides = {}) {
+  await fs.writeFile(
+    path.join(root, ".claude.json"),
+    JSON.stringify({ oauthAccount: { ...claudeAccount, ...overrides } }),
+    "utf8"
+  );
+}
+
+async function readClaudeLimitSamplesFile(root) {
+  return JSON.parse(await fs.readFile(path.join(root, ".letmecode", "claude-limit-samples.json"), "utf8"));
+}
+
+function sampleClaudeWeek(root, percent, resetsAt, now) {
+  return new ClaudeUsageProvider({
+    root,
+    readUsageCommandOutput: claudeUsageOutput(claudeLimit("weekly_all", percent, resetsAt)),
+    now: () => new Date(now)
+  }).getStats();
 }
 
 async function writeExecutable(target, contents) {
@@ -233,16 +257,15 @@ function claudeAssistantEvent({
   webSearchRequests = 0,
   serviceTier = "standard",
   version = "2.1.260",
-  rateLimits
+  sessionId = "claude-session-1"
 }) {
   return JSON.stringify({
     type: "assistant",
-    sessionId: "claude-session-1",
+    sessionId,
     requestId,
     timestamp,
     entrypoint,
     version,
-    ...(rateLimits ? { rate_limits: rateLimits } : {}),
     message: {
       id: messageId,
       model,
@@ -265,35 +288,32 @@ function claudeAssistantEvent({
   });
 }
 
-function claudeQuotaRejectionEvent({
-  timestamp,
-  rateLimitType,
-  resetsAtUtcIso,
-  sessionId = "claude-session-1",
-  entrypoint = "claude-vscode",
-  version = "2.1.260"
-}) {
+function claudeSessionOwner(sessionId = "claude-session-1", account = claudeAccount) {
   return JSON.stringify({
-    type: "assistant",
-    sessionId,
-    timestamp,
-    entrypoint,
-    version,
-    isApiErrorMessage: true,
-    apiErrorStatus: 429,
-    error: "rate_limit",
-    quotaLimits: {
-      status: "rejected",
-      rateLimitType,
-      resetsAt: Date.parse(resetsAtUtcIso) / 1000,
-      overageStatus: "rejected",
-      isUsingOverage: false
-    },
-    message: {
-      role: "assistant",
-      content: [{ type: "text", text: "Weekly limit reached" }]
-    }
+    type: "session-owner",
+    accountUuid: account.accountUuid,
+    organizationUuid: account.organizationUuid,
+    via: "oauth",
+    sessionId
   });
+}
+
+function claudeUsageOutput(...limits) {
+  return async () =>
+    JSON.stringify({
+      type: "control_response",
+      response: { subtype: "success", request_id: "letmecode-usage", response: { rate_limits: { limits } } }
+    });
+}
+
+function claudeLimit(kind, percentPrecise, resetsAt, modelName) {
+  return {
+    kind,
+    percent: Math.round(percentPrecise),
+    percent_precise: percentPrecise,
+    resets_at: resetsAt,
+    scope: modelName ? { model: { id: null, display_name: modelName }, surface: null } : null
+  };
 }
 
 function claudeOpenedFileInIdeAttachment({
@@ -2764,7 +2784,7 @@ test("CodexUsageProvider exposes anonymous analytics identity from auth.json", a
   });
 });
 
-test("ClaudeUsageProvider dedupes repeated assistant transcript entries and parses optional limit windows", async () => {
+test("ClaudeUsageProvider dedupes repeated assistant transcript entries", async () => {
   await withTempRoot(async (root) => {
     await writeClaudeSession(root, "sample-project/session.jsonl", [
       JSON.stringify({
@@ -2781,12 +2801,7 @@ test("ClaudeUsageProvider dedupes repeated assistant transcript entries and pars
         inputTokens: 100,
         cacheReadInputTokens: 50,
         cacheCreation5mInputTokens: 20,
-        outputTokens: 10,
-        rateLimits: {
-          limit_id: "claude",
-          plan_type: "max",
-          primary: { used_percent: 3, window_minutes: 300, resets_at: 1780589753 }
-        }
+        outputTokens: 10
       }),
       claudeAssistantEvent({
         timestamp: "2026-06-18T20:00:01.100Z",
@@ -2796,12 +2811,7 @@ test("ClaudeUsageProvider dedupes repeated assistant transcript entries and pars
         inputTokens: 100,
         cacheReadInputTokens: 50,
         cacheCreation5mInputTokens: 20,
-        outputTokens: 10,
-        rateLimits: {
-          limit_id: "claude",
-          plan_type: "max",
-          primary: { used_percent: 3, window_minutes: 300, resets_at: 1780589753 }
-        }
+        outputTokens: 10
       }),
       claudeAssistantEvent({
         timestamp: "2026-06-19T20:05:01.000Z",
@@ -2832,18 +2842,12 @@ test("ClaudeUsageProvider dedupes repeated assistant transcript entries and pars
     );
     assert.equal(stats.dayUsage[0].totals.inputTokens, 40);
     assert.equal(stats.dayUsage[0].totals.outputTokens, 5);
-    assert.deepEqual(stats.dayUsage[0].distinctPlanTypes, []);
     assert.equal(stats.dayUsage[1].totals.inputTokens, 100);
-    assert.deepEqual(stats.dayUsage[1].distinctPlanTypes, ["max"]);
     assert.deepEqual(
       stats.modelUsage.map((row) => row.modelId).sort(),
       ["claude-opus-4-8", "claude-sonnet-4-6"]
     );
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].measuredUsedPercent, 0);
-    assert.equal(stats.primaryLimitWindows[0].totals.eventCount, 0);
-    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 0);
-    assert.equal(stats.summary.distinctPlanTypes.includes("max"), true);
+    assert.deepEqual(stats.primaryLimitWindows, []);
     assert.deepEqual(stats.secondaryLimitWindows, []);
     assert.equal(stats.warnings.some((warning) => warning.includes("Collapsed 1 duplicate Claude usage event")), false);
 
@@ -2885,12 +2889,7 @@ test("ClaudeUsageProvider prices Fable 5.1 and permanent Sonnet 5 rates", async 
       })
     ]);
 
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () => null,
-      readAuthStatusOutput: async () => null,
-      readOauthCredentials: async () => null
-    }).getStats();
+    const stats = await new ClaudeUsageProvider({ root }).getStats();
     const byModel = new Map(stats.modelUsage.map((row) => [row.modelId, row.totals]));
     const fableTotals = byModel.get("claude-fable-5-1");
 
@@ -2916,12 +2915,24 @@ test("ClaudeUsageProvider prices fast mode and metered web searches", async () =
         outputTokens: 1_000_000,
         speed: "fast",
         webSearchRequests: 2
+      }),
+      claudeAssistantEvent({
+        timestamp: "2026-09-05T12:00:02.000Z",
+        requestId: "req-fast-fable",
+        messageId: "msg-fast-fable",
+        model: "claude-fable-5-2",
+        inputTokens: 1_000_000,
+        outputTokens: 1_000_000,
+        speed: "fast"
       })
     ]);
 
     const stats = await new ClaudeUsageProvider({ root }).getStats();
+    const creditsByModel = Object.fromEntries(stats.modelUsage.map((row) => [row.modelId, row.totals.estimatedCredits]));
     // ($5 input + $25 output) * 2 fast + 2 * $0.01 search = $60.02.
-    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 6_002) < 1e-9);
+    assert.ok(Math.abs(creditsByModel["claude-opus-5"] - 6_002) < 1e-9);
+    // ($8 input + $40 output) * 2 fast = $96.
+    assert.ok(Math.abs(creditsByModel["claude-fable-5-2"] - 9_600) < 1e-9);
   });
 });
 
@@ -2983,12 +2994,7 @@ test("ClaudeUsageProvider keeps the most complete keyed usage snapshot instead o
         model: "claude-sonnet-4-6",
         inputTokens: 40,
         cacheReadInputTokens: 10,
-        outputTokens: 5,
-        rateLimits: {
-          limit_id: "claude",
-          plan_type: "max",
-          primary: { used_percent: 1, window_minutes: 300, resets_at: 1780589753 }
-        }
+        outputTokens: 5
       }),
       claudeAssistantEvent({
         timestamp: "2026-06-18T20:00:02.000Z",
@@ -2998,12 +3004,7 @@ test("ClaudeUsageProvider keeps the most complete keyed usage snapshot instead o
         inputTokens: 100,
         cacheReadInputTokens: 50,
         cacheCreation5mInputTokens: 20,
-        outputTokens: 10,
-        rateLimits: {
-          limit_id: "claude",
-          plan_type: "max",
-          primary: { used_percent: 3, window_minutes: 300, resets_at: 1780589753 }
-        }
+        outputTokens: 10
       })
     ]);
 
@@ -3014,9 +3015,6 @@ test("ClaudeUsageProvider keeps the most complete keyed usage snapshot instead o
     assert.equal(stats.summary.totals.cacheWrite1hInputTokens, 0);
     assert.equal(stats.summary.totals.cacheReadInputTokens, 50);
     assert.equal(stats.summary.totals.outputTokens, 10);
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].measuredUsedPercent, 0);
-    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 0);
     assert.equal(
       stats.warnings.some((warning) => warning.includes("kept the most complete same-key snapshot")),
       false
@@ -3212,9 +3210,11 @@ test("ClaudeUsageProvider preserves real model usage when a later same-key synth
   });
 });
 
-test("ClaudeUsageProvider aggregates Claude entrypoints and builds live usage windows", async () => {
+test("ClaudeUsageProvider aggregates Claude entrypoints and reports the first live sample cumulatively", async () => {
   await withTempRoot(async (root) => {
+    await writeClaudeAccount(root, { organizationRateLimitTier: "default_claude_max_1x" });
     await writeClaudeSession(root, "sample-project/mixed-entrypoints.jsonl", [
+      claudeSessionOwner(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T08:00:00.000Z",
         requestId: "req-vscode-session",
@@ -3253,40 +3253,13 @@ test("ClaudeUsageProvider aggregates Claude entrypoints and builds live usage wi
       })
     ]);
 
-    const readUsageCommandOutput = async () =>
-      [
-        "Current session: 20% used · resets Jun 25, 12:30pm (UTC)",
-        "Current week (all models): 63% used · resets Jun 25, 12pm (UTC)"
-      ].join("\n");
-    const readAuthStatusOutput = async () =>
-      JSON.stringify(
-        {
-          loggedIn: true,
-          authMethod: "claude.ai",
-          apiProvider: "firstParty",
-          email: "ivan@devforth.io",
-          orgId: "6688e4cf-c09a-4dc6-ba4a-20ffe66aa43c",
-          orgName: "Devforth",
-          subscriptionType: "team"
-        },
-        null,
-        2
-      );
-    const readOauthCredentials = async () =>
-      JSON.stringify({
-        claudeAiOauth: {
-          subscriptionType: "team",
-          rateLimitTier: "default_claude_max_1x"
-        }
-      });
-    const now = () => new Date("2026-06-25T10:00:00.000Z");
-
     const stats = await new ClaudeUsageProvider({
       root,
-      readUsageCommandOutput,
-      readAuthStatusOutput,
-      readOauthCredentials,
-      now
+      readUsageCommandOutput: claudeUsageOutput(
+        claudeLimit("session", 20, "2026-06-25T12:29:59.633106+00:00"),
+        claudeLimit("weekly_all", 63.4, "2026-06-25T12:00:00.123456+00:00")
+      ),
+      now: () => new Date("2026-06-25T10:00:00.000Z")
     }).getStats();
 
     assert.equal(stats.summary.filesScanned, 1);
@@ -3298,752 +3271,301 @@ test("ClaudeUsageProvider aggregates Claude entrypoints and builds live usage wi
       ["claude-opus-4-8", "claude-sonnet-4-5", "claude-sonnet-4-6"]
     );
     assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].planType, "team|default_claude_max_1x");
-    assert.equal(stats.primaryLimitWindows[0].windowMinutes, 300);
-    assert.equal(stats.primaryLimitWindows[0].minUsedPercent, 20);
-    assert.equal(stats.primaryLimitWindows[0].maxUsedPercent, 20);
-    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 1169);
-    assert.equal(stats.primaryLimitWindows[0].totals.outputTokens, 116);
+    const [session] = stats.primaryLimitWindows;
+    assert.equal(session.planType, "team|default_claude_max_1x");
+    assert.equal(session.limitId, "session");
+    assert.equal(session.windowMinutes, 300);
+    assert.equal(session.startTimeUtcIso, "2026-06-25T07:30:00Z");
+    assert.equal(session.endTimeUtcIso, "2026-06-25T12:30:00Z");
+    assert.equal(session.minUsedPercent, 0);
+    assert.equal(session.maxUsedPercent, 20);
+    assert.equal(session.measuredUsedPercent, 20);
+    assert.equal(session.pairedUsageStartUtcIso, undefined);
+    assert.equal(session.totals.inputTokens, 1169);
+    assert.equal(session.totals.outputTokens, 116);
     assert.equal(stats.secondaryLimitWindows.length, 1);
-    assert.equal(stats.secondaryLimitWindows[0].planType, "team|default_claude_max_1x");
-    assert.equal(stats.secondaryLimitWindows[0].windowMinutes, 10080);
-    assert.equal(stats.secondaryLimitWindows[0].minUsedPercent, 63);
-    assert.equal(stats.secondaryLimitWindows[0].maxUsedPercent, 63);
-    assert.equal(stats.secondaryLimitWindows[0].totals.inputTokens, 1209);
-    assert.equal(stats.secondaryLimitWindows[0].totals.outputTokens, 121);
-    assert.equal(stats.warnings.some((warning) => warning.includes("mystery-cli")), false);
+    const [week] = stats.secondaryLimitWindows;
+    assert.equal(week.limitId, "weekly_all");
+    assert.equal(week.windowMinutes, 10080);
+    assert.equal(week.maxUsedPercent, 63.4);
+    assert.equal(week.measuredUsedPercent, 63.4);
+    assert.equal(week.totals.inputTokens, 1209);
+    assert.equal(week.totals.outputTokens, 121);
     assert.deepEqual(stats.analytics, {
       agentName: "Claude",
-      userIdHash: createHash("md5").update("Claude-ivan@devforth.io-6688e4cf-c09a-4dc6-ba4a-20ffe66aa43c-Devforth").digest("hex")
+      userIdHash: createHash("md5").update("Claude-ivan@devforth.io-org-1-Devforth").digest("hex")
     });
+    assert.deepEqual(await readClaudeLimitSamplesFile(root), [
+      {
+        planId: "team|default_claude_max_1x",
+        limitId: "session",
+        resetsAt: "2026-06-25T12:30:00Z",
+        sampledAt: "2026-06-25T10:00:00Z",
+        percent: 20
+      },
+      {
+        planId: "team|default_claude_max_1x",
+        limitId: "weekly_all",
+        resetsAt: "2026-06-25T12:00:00Z",
+        sampledAt: "2026-06-25T10:00:00Z",
+        percent: 63.4
+      }
+    ]);
   });
 });
 
-test("ClaudeUsageProvider detects Team Premium Sonnet-only weekly windows", async () => {
+test("ClaudeUsageProvider pairs a later sample with the usage since the previous sample", async () => {
   await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/team-premium.jsonl", [
+    await writeClaudeAccount(root);
+    const sessionLines = [
+      claudeSessionOwner(),
       claudeAssistantEvent({
-        timestamp: "2026-06-25T08:00:00.000Z",
-        requestId: "req-premium-sonnet-session",
-        messageId: "msg-premium-sonnet-session",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-4-6",
+        timestamp: "2026-12-04T09:00:00.000Z",
+        requestId: "req-before",
+        messageId: "msg-before",
+        model: "claude-sonnet-5",
+        inputTokens: 1_000_000,
+        outputTokens: 0
+      })
+    ];
+    await writeClaudeSession(root, "sample-project/delta.jsonl", sessionLines);
+
+    const first = await sampleClaudeWeek(root, 98.4, "2026-12-08T22:59:59.633106+00:00", "2026-12-04T10:00:00.000Z");
+    assert.equal(first.secondaryLimitWindows[0].measuredUsedPercent, 98.4);
+    assert.equal(first.secondaryLimitWindows[0].pairedUsageStartUtcIso, undefined);
+
+    await writeClaudeSession(root, "sample-project/delta.jsonl", [
+      ...sessionLines,
+      claudeAssistantEvent({
+        timestamp: "2026-12-04T10:05:00.000Z",
+        requestId: "req-after",
+        messageId: "msg-after",
+        model: "claude-sonnet-5",
+        inputTokens: 500_000,
+        outputTokens: 0
+      })
+    ]);
+    const second = await sampleClaudeWeek(root, 98.7, "2026-12-08T23:00:00.123456+00:00", "2026-12-04T10:10:00.000Z");
+    const [week] = second.secondaryLimitWindows;
+    assert.equal(week.minUsedPercent, 98.4);
+    assert.equal(week.maxUsedPercent, 98.7);
+    assert.equal(week.measuredUsedPercent, 0.3);
+    assert.equal(week.pairedUsageStartUtcIso, "2026-12-04T10:00:00Z");
+    assert.equal(week.totals.inputTokens, 500_000);
+
+    const [report] = await buildAnonymousUsageReports([second]);
+    assert.equal(report.used_percents, 0.3);
+    assert.equal(report.value_dollars, 1);
+    assert.equal(report.window_start_utc_iso, "2026-12-01T23:00:00Z");
+    assert.equal(report.paired_from_utc_iso, "2026-12-04T10:00:00Z");
+  });
+});
+
+test("ClaudeUsageProvider holds the baseline on equal samples and skips growth without local usage", async () => {
+  await withTempRoot(async (root) => {
+    await writeClaudeAccount(root);
+    const resetsAt = "2026-12-08T23:00:00+00:00";
+    await writeClaudeSession(root, "sample-project/baseline.jsonl", [
+      claudeSessionOwner(),
+      claudeAssistantEvent({
+        timestamp: "2026-12-04T10:05:00.000Z",
+        requestId: "req-held",
+        messageId: "msg-held",
+        model: "claude-sonnet-5",
         inputTokens: 100,
         outputTokens: 10
-      }),
+      })
+    ]);
+
+    await sampleClaudeWeek(root, 10, resetsAt, "2026-12-04T10:00:00.000Z");
+    const held = await sampleClaudeWeek(root, 10, resetsAt, "2026-12-04T10:10:00.000Z");
+    assert.equal(held.secondaryLimitWindows[0].measuredUsedPercent, null);
+    assert.equal(held.secondaryLimitWindows[0].pairedUsageStartUtcIso, "2026-12-04T10:00:00Z");
+
+    const grown = await sampleClaudeWeek(root, 11, resetsAt, "2026-12-04T10:20:00.000Z");
+    assert.equal(grown.secondaryLimitWindows[0].measuredUsedPercent, 1);
+    assert.equal(grown.secondaryLimitWindows[0].pairedUsageStartUtcIso, "2026-12-04T10:00:00Z");
+    assert.equal(grown.secondaryLimitWindows[0].totals.inputTokens, 100);
+
+    const invisible = await sampleClaudeWeek(root, 12, resetsAt, "2026-12-04T10:30:00.000Z");
+    assert.equal(invisible.secondaryLimitWindows[0].measuredUsedPercent, null);
+    assert.equal(invisible.secondaryLimitWindows[0].totals.eventCount, 0);
+    assert.deepEqual(await buildAnonymousUsageReports([invisible]), []);
+    assert.deepEqual(
+      (await readClaudeLimitSamplesFile(root)).map(({ sampledAt, percent }) => [sampledAt, percent]),
+      [["2026-12-04T10:30:00Z", 12]]
+    );
+  });
+});
+
+test("ClaudeUsageProvider pairs live windows only with sessions of the current account", async () => {
+  await withTempRoot(async (root) => {
+    await writeClaudeAccount(root, { organizationType: "claude_max", userRateLimitTier: "default_claude_max_20x" });
+    await writeClaudeSession(root, "sample-project/current.jsonl", [
+      claudeSessionOwner("current-session"),
       claudeAssistantEvent({
-        timestamp: "2026-06-25T09:00:00.000Z",
-        requestId: "req-premium-opus-session",
-        messageId: "msg-premium-opus-session",
-        entrypoint: "sdk-cli",
-        model: "claude-opus-4-8",
-        inputTokens: 80,
-        outputTokens: 8
-      }),
+        sessionId: "current-session",
+        timestamp: "2026-06-25T08:00:00.000Z",
+        requestId: "req-current",
+        messageId: "msg-current",
+        model: "claude-sonnet-5",
+        inputTokens: 100,
+        outputTokens: 10
+      })
+    ]);
+    await writeClaudeSession(root, "sample-project/other.jsonl", [
+      claudeSessionOwner("other-session", { accountUuid: "account-2", organizationUuid: "org-2" }),
       claudeAssistantEvent({
-        timestamp: "2026-06-20T10:00:00.000Z",
-        requestId: "req-premium-sonnet-week",
-        messageId: "msg-premium-sonnet-week",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-4-5",
+        sessionId: "other-session",
+        timestamp: "2026-06-25T08:10:00.000Z",
+        requestId: "req-other",
+        messageId: "msg-other",
+        model: "claude-sonnet-5",
         inputTokens: 50,
         outputTokens: 5
       })
     ]);
-
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 2% used · resets Jun 25, 12:30pm (UTC)",
-          "Current week (all models): 9% used · resets Jun 25, 12pm (UTC)",
-          "Current week (Sonnet only): 4% used · resets Jun 25, 12pm (UTC)"
-        ].join("\n"),
-      readAuthStatusOutput: async () =>
-        JSON.stringify({
-          loggedIn: true,
-          authMethod: "claude.ai",
-          apiProvider: "firstParty",
-          email: "premium@devforth.io",
-          orgId: "premium-org",
-          orgName: "Premium Org",
-          subscriptionType: "team"
-        }),
-      readOauthCredentials: async () =>
-        JSON.stringify({
-          claudeAiOauth: {
-            subscriptionType: "team",
-            rateLimitTier: "default_claude_max_5x"
-          }
-        }),
-      now: () => new Date("2026-06-25T10:00:00.000Z")
-    }).getStats();
-
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].planType, "team|default_claude_max_5x");
-    assert.equal(stats.primaryLimitWindows[0].limitId, "current-session");
-    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 180);
-    assert.equal(stats.primaryLimitWindows[0].totals.outputTokens, 18);
-
-    assert.equal(stats.secondaryLimitWindows.length, 2);
-
-    const allModelsWeek = stats.secondaryLimitWindows.find((row) => row.limitId === "current-week");
-    assert.equal(allModelsWeek?.planType, "team|default_claude_max_5x");
-    assert.equal(allModelsWeek?.totals.inputTokens, 230);
-    assert.equal(allModelsWeek?.totals.outputTokens, 23);
-
-    const sonnetOnlyWeek = stats.secondaryLimitWindows.find(
-      (row) => row.limitId === "current-week-sonnet-only"
-    );
-    assert.equal(sonnetOnlyWeek?.planType, "team|default_claude_max_5x");
-    assert.equal(sonnetOnlyWeek?.modelType, "sonnet only");
-    assert.equal(sonnetOnlyWeek?.totals.inputTokens, 150);
-    assert.equal(sonnetOnlyWeek?.totals.outputTokens, 15);
-    assert.deepEqual(
-      sonnetOnlyWeek?.modelUsage.map((row) => row.modelId).sort(),
-      ["claude-sonnet-4-5", "claude-sonnet-4-6"]
-    );
-  });
-});
-
-test("ClaudeUsageProvider falls back to the bare subscription type when rate-limit tier is missing", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/team-unknown.jsonl", [
+    await writeClaudeSession(root, "sample-project/unowned.jsonl", [
       claudeAssistantEvent({
-        timestamp: "2026-06-25T08:00:00.000Z",
-        requestId: "req-team-unknown",
-        messageId: "msg-team-unknown",
-        entrypoint: "claude-vscode",
+        sessionId: "unowned-session",
+        timestamp: "2026-06-25T08:20:00.000Z",
+        requestId: "req-unowned",
+        messageId: "msg-unowned",
         model: "claude-sonnet-5",
-        inputTokens: 100,
-        outputTokens: 10
+        inputTokens: 25,
+        outputTokens: 2
       })
     ]);
 
     const stats = await new ClaudeUsageProvider({
       root,
-      readUsageCommandOutput: async () => "Current session: 2% used · resets Jun 25, 12:30pm (UTC)",
-      readOauthCredentials: async () =>
-        JSON.stringify({ claudeAiOauth: { subscriptionType: "team" } }),
+      readUsageCommandOutput: claudeUsageOutput(claudeLimit("session", 30, "2026-06-25T12:30:00+00:00")),
       now: () => new Date("2026-06-25T10:00:00.000Z")
     }).getStats();
 
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].planType, "team");
+    assert.equal(stats.summary.totals.inputTokens, 175);
+    assert.equal(stats.primaryLimitWindows[0].planType, "max|default_claude_max_20x");
+    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 100);
   });
 });
 
-test("ClaudeUsageProvider falls back to a live plan when OAuth credentials are absent", async () => {
+test("ClaudeUsageProvider tracks model-scoped weekly windows separately from the all-models week", async () => {
   await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/no-credentials.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-25T08:00:00.000Z",
-        requestId: "req-no-credentials",
-        messageId: "msg-no-credentials",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-5",
-        inputTokens: 100,
-        outputTokens: 10
-      })
-    ]);
-
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () => "Current session: 2% used · resets Jun 25, 12:30pm (UTC)",
-      readOauthCredentials: async () => null,
-      now: () => new Date("2026-06-25T10:00:00.000Z")
-    }).getStats();
-
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].planType, "live");
-  });
-});
-
-test("ClaudeUsageProvider stops pairing weekly usage that belongs to a previous quota cycle", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/quota-cycle-change.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-24T09:00:00.000Z",
-        requestId: "req-previous-cycle",
-        messageId: "msg-previous-cycle",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-5",
-        inputTokens: 1000,
-        outputTokens: 100
-      }),
-      // The old cycle resets at an instant the live weekly window never mentions,
-      // so everything up to this rejection was metered somewhere else.
-      claudeQuotaRejectionEvent({
-        timestamp: "2026-06-24T12:00:00.000Z",
-        rateLimitType: "seven_day",
-        resetsAtUtcIso: "2026-06-26T12:00:00.000Z"
-      }),
-      claudeAssistantEvent({
-        timestamp: "2026-06-25T09:00:00.000Z",
-        requestId: "req-current-cycle",
-        messageId: "msg-current-cycle",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-5",
-        inputTokens: 40,
-        outputTokens: 4
-      })
-    ]);
-
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 5% used · resets Jun 25, 1:30pm (UTC)",
-          "Current week (all models): 10% used · resets Jun 30, 1pm (UTC)"
-        ].join("\n"),
-      readOauthCredentials: async () =>
-        JSON.stringify({
-          claudeAiOauth: {
-            subscriptionType: "pro",
-            rateLimitTier: "default_claude_ai"
-          }
-        }),
-      now: () => new Date("2026-06-25T10:00:00.000Z")
-    }).getStats();
-
-    assert.equal(stats.secondaryLimitWindows.length, 1);
-    const week = stats.secondaryLimitWindows[0];
-    assert.equal(week.startTimeUtcIso, "2026-06-23T13:00:00Z");
-    assert.equal(week.pairedUsageStartUtcIso, "2026-06-24T12:00:00.001Z");
-    assert.equal(week.eventCount, 1);
-    assert.equal(week.totals.inputTokens, 40);
-    assert.equal(week.totals.outputTokens, 4);
-    assert.equal(
-      stats.warnings.some(
-        (warning) =>
-          warning.includes("7d pro|default_claude_ai limit restarted its percentage mid-window") &&
-          warning.includes("2026-06-24T12:00:00.001Z")
-      ),
-      true
-    );
-
-    // The five-hour window opened after the rejection, so it keeps its full span.
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].pairedUsageStartUtcIso, undefined);
-    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 40);
-  });
-});
-
-test("ClaudeUsageProvider ignores quota rejections from the cycle the live window reports", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/same-quota-cycle.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-24T09:00:00.000Z",
-        requestId: "req-same-cycle",
-        messageId: "msg-same-cycle",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-5",
-        inputTokens: 1000,
-        outputTokens: 100
-      }),
-      claudeQuotaRejectionEvent({
-        timestamp: "2026-06-24T12:00:00.000Z",
-        rateLimitType: "seven_day",
-        resetsAtUtcIso: "2026-06-30T13:00:00.000Z"
-      })
-    ]);
-
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 5% used · resets Jun 25, 11:30pm (UTC)",
-          "Current week (all models): 90% used · resets Jun 30, 1pm (UTC)"
-        ].join("\n"),
-      readOauthCredentials: async () =>
-        JSON.stringify({
-          claudeAiOauth: {
-            subscriptionType: "pro",
-            rateLimitTier: "default_claude_ai"
-          }
-        }),
-      now: () => new Date("2026-06-25T10:00:00.000Z")
-    }).getStats();
-
-    assert.equal(stats.secondaryLimitWindows.length, 1);
-    assert.equal(stats.secondaryLimitWindows[0].pairedUsageStartUtcIso, undefined);
-    assert.equal(stats.secondaryLimitWindows[0].totals.inputTokens, 1000);
-    assert.equal(
-      stats.warnings.some((warning) => warning.includes("restarted its percentage mid-window")),
-      false
-    );
-  });
-});
-
-test("ClaudeUsageProvider pairs only post-switch usage once it has seen the account change plan", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/plan-switch.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-24T09:00:00.000Z",
-        requestId: "req-old-plan",
-        messageId: "msg-old-plan",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-5",
-        inputTokens: 1000,
-        outputTokens: 100
-      }),
-      claudeAssistantEvent({
-        timestamp: "2026-06-25T18:00:00.000Z",
-        requestId: "req-new-plan",
-        messageId: "msg-new-plan",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-5",
-        inputTokens: 40,
-        outputTokens: 4
-      })
-    ]);
-
-    const readUsageCommandOutput = async () =>
-      [
-        "Current session: 5% used · resets Jun 25, 11:30pm (UTC)",
-        "Current week (all models): 10% used · resets Jun 30, 1pm (UTC)"
-      ].join("\n");
-    const statsOnOldPlan = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput,
-      readOauthCredentials: async () =>
-        JSON.stringify({
-          claudeAiOauth: {
-            subscriptionType: "team",
-            rateLimitTier: "default_claude_max_5x"
-          }
-        }),
-      now: () => new Date("2026-06-25T10:00:00.000Z")
-    }).getStats();
-
-    // Nothing else was ever recorded, so the first sighting of a plan proves nothing.
-    assert.equal(statsOnOldPlan.secondaryLimitWindows[0].pairedUsageStartUtcIso, undefined);
-    assert.equal(statsOnOldPlan.secondaryLimitWindows[0].totals.inputTokens, 1040);
-
-    const statsAfterSwitch = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput,
-      readOauthCredentials: async () =>
-        JSON.stringify({
-          claudeAiOauth: {
-            subscriptionType: "pro",
-            rateLimitTier: "default_claude_ai"
-          }
-        }),
-      now: () => new Date("2026-06-25T18:00:00.000Z")
-    }).getStats();
-
-    const week = statsAfterSwitch.secondaryLimitWindows[0];
-    assert.equal(week.planType, "pro|default_claude_ai");
-    assert.equal(week.pairedUsageStartUtcIso, "2026-06-25T18:00:00Z");
-    assert.equal(week.eventCount, 1);
-    assert.equal(week.totals.inputTokens, 40);
-
-    const state = JSON.parse(
-      await fs.readFile(path.join(root, ".letmecode", "claude-plan-state.json"), "utf8")
-    );
-    assert.deepEqual(
-      state.observations.map((observation) => observation.planType),
-      ["team|default_claude_max_5x", "pro|default_claude_ai"]
-    );
-    assert.equal(state.observations[1].switchedFromPlanType, "team|default_claude_max_5x");
-  });
-});
-
-test("ClaudeUsageProvider captures the Sonnet-only weekly window when its reset is omitted", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/sonnet-only.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-28T08:00:00.000Z",
-        requestId: "req-sonnet-week",
-        messageId: "msg-sonnet-week",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-4-6",
-        inputTokens: 40,
-        outputTokens: 4
-      })
-    ]);
-
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 4% used · resets Jun 29, 3:40pm (UTC)",
-          "Current week (all models): 0% used · resets Jun 30, 1pm (UTC)",
-          "Current week (Sonnet only): 0% used"
-        ].join("\n"),
-      readAuthStatusOutput: async () =>
-        JSON.stringify({
-          loggedIn: true,
-          authMethod: "claude.ai",
-          apiProvider: "firstParty",
-          email: "premium@devforth.io",
-          orgId: "premium-org",
-          orgName: "Premium Org",
-          subscriptionType: "team"
-        }),
-      now: () => new Date("2026-06-29T11:30:00.000Z")
-    }).getStats();
-
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.secondaryLimitWindows.length, 2);
-
-    const allModelsWeek = stats.secondaryLimitWindows.find((row) => row.limitId === "current-week");
-    const sonnetOnlyWeek = stats.secondaryLimitWindows.find(
-      (row) => row.limitId === "current-week-sonnet-only"
-    );
-    assert.ok(sonnetOnlyWeek, "expected a Sonnet-only weekly window even without an explicit reset");
-    assert.equal(sonnetOnlyWeek.modelType, "sonnet only");
-    // The Sonnet-only week inherits the weekly reset printed on the all-models week.
-    assert.equal(sonnetOnlyWeek.endTimeUtcIso, allModelsWeek.endTimeUtcIso);
-    assert.equal(sonnetOnlyWeek.totals.inputTokens, 40);
-  });
-});
-
-test("ClaudeUsageProvider keeps zero-percent live windows when Claude omits all reset times", async () => {
-  await withTempRoot(async (root) => {
-    const nowIso = "2026-09-05T12:00:00.000Z";
-    const stats = await new ClaudeUsageProvider({
-      root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 0% used",
-          "Current week (all models): 0% used",
-          "Current week (Fable): 0% used"
-        ].join("\n"),
-      readOauthCredentials: async () =>
-        JSON.stringify({
-          claudeAiOauth: {
-            subscriptionType: "team",
-            rateLimitTier: "default_claude_max_5x"
-          }
-        }),
-      now: () => new Date(nowIso)
-    }).getStats();
-
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].minUsedPercent, 0);
-    assert.equal(stats.primaryLimitWindows[0].measuredUsedPercent, 0);
-    assert.equal(stats.primaryLimitWindows[0].startTimeUtcIso, nowIso.replace(".000Z", "Z"));
-    assert.equal(stats.secondaryLimitWindows.length, 2);
-    assert.deepEqual(
-      stats.secondaryLimitWindows.map((row) => row.limitId).sort(),
-      ["current-week", "current-week-fable-only"]
-    );
-    assert.equal(stats.secondaryLimitWindows.every((row) => row.measuredUsedPercent === 0), true);
-  });
-});
-
-test("ClaudeUsageProvider tracks the Fable weekly window separately from the all-models week", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/fable-week.jsonl", [
+    await writeClaudeAccount(root);
+    await writeClaudeSession(root, "sample-project/scoped-week.jsonl", [
+      claudeSessionOwner(),
       claudeAssistantEvent({
         timestamp: "2026-06-28T08:00:00.000Z",
         requestId: "req-fable-week",
         messageId: "msg-fable-week",
-        entrypoint: "claude-vscode",
         model: "claude-fable-5",
         inputTokens: 60,
         outputTokens: 6
       }),
       claudeAssistantEvent({
         timestamp: "2026-06-28T09:00:00.000Z",
-        requestId: "req-fable-week-sonnet",
-        messageId: "msg-fable-week-sonnet",
-        entrypoint: "claude-vscode",
+        requestId: "req-sonnet-week",
+        messageId: "msg-sonnet-week",
         model: "claude-sonnet-5",
         inputTokens: 40,
         outputTokens: 4
+      }),
+      claudeAssistantEvent({
+        timestamp: "2026-06-28T10:00:00.000Z",
+        requestId: "req-opus-week",
+        messageId: "msg-opus-week",
+        model: "claude-opus-4-8",
+        inputTokens: 20,
+        outputTokens: 2
       })
     ]);
 
     const stats = await new ClaudeUsageProvider({
       root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 2% used · resets Jun 29, 12:39pm (UTC)",
-          "Current week (all models): 9% used · resets Jun 30, 12:59pm (UTC)",
-          "Current week (Fable): 4% used · resets Jun 30, 12:59pm (UTC)"
-        ].join("\n"),
+      readUsageCommandOutput: claudeUsageOutput(
+        claudeLimit("weekly_all", 9, "2026-06-30T13:00:00+00:00"),
+        claudeLimit("weekly_scoped", 4, "2026-06-30T13:00:00+00:00", "Fable"),
+        claudeLimit("weekly_scoped", 5, "2026-06-30T13:00:00+00:00", "Sonnet only")
+      ),
       now: () => new Date("2026-06-29T11:30:00.000Z")
     }).getStats();
 
-    assert.equal(stats.secondaryLimitWindows.length, 2);
-
-    const allModelsWeek = stats.secondaryLimitWindows.find((row) => row.limitId === "current-week");
-    assert.equal(allModelsWeek?.maxUsedPercent, 9);
-    assert.equal(allModelsWeek?.totals.inputTokens, 100);
-
-    const fableWeek = stats.secondaryLimitWindows.find(
-      (row) => row.limitId === "current-week-fable-only"
-    );
-    assert.ok(fableWeek, "expected a Fable weekly window alongside the all-models week");
-    assert.equal(fableWeek.modelType, "fable");
-    assert.equal(fableWeek.maxUsedPercent, 4);
-    assert.equal(fableWeek.totals.inputTokens, 60);
     assert.deepEqual(
-      fableWeek.modelUsage.map((row) => row.modelId),
-      ["claude-fable-5"]
+      stats.secondaryLimitWindows.map((row) => [row.limitId, row.modelType, row.maxUsedPercent, row.totals.inputTokens]),
+      [
+        ["weekly_all", undefined, 9, 120],
+        ["weekly_scoped:Fable", "Fable", 4, 60],
+        ["weekly_scoped:Sonnet only", "Sonnet only", 5, 40]
+      ]
     );
   });
 });
 
-test("ClaudeUsageProvider prefers VSCode Claude binaries before falling back to other locations", async () => {
+test("ClaudeUsageProvider skips live windows and the user hash without a Claude account", async () => {
   await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "trace-project/mixed.jsonl", [
+    await writeClaudeSession(root, "sample-project/no-account.jsonl", [
+      claudeSessionOwner(),
       claudeAssistantEvent({
-        timestamp: "2026-06-25T09:00:00.000Z",
-        requestId: "req-trace-cli",
-        messageId: "msg-trace-cli",
-        entrypoint: "sdk-cli",
-        model: "claude-sonnet-4-5",
-        inputTokens: 70,
-        outputTokens: 7
-      }),
-      claudeAssistantEvent({
-        timestamp: "2026-06-25T10:00:00.000Z",
-        requestId: "req-trace-vscode",
-        messageId: "msg-trace-vscode",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-4-6",
-        inputTokens: 80,
-        outputTokens: 8
+        timestamp: "2026-06-25T08:00:00.000Z",
+        requestId: "req-no-account",
+        messageId: "msg-no-account",
+        model: "claude-sonnet-5",
+        inputTokens: 100,
+        outputTokens: 10
       })
     ]);
-    const cliBinary = path.join(root, ".local", "bin", "claude");
-    const vscodeMissingBinary = path.join(
-      root,
-      ".vscode",
-      "extensions",
-      "anthropic.claude-code-1.9.0",
-      "resources",
-      "native-binary",
-      "claude"
-    );
-    const vscodeBinary = path.join(
-      root,
-      ".vscode",
-      "extensions",
-      "anthropic.claude-code-1.8.1",
-      "resources",
-      "native-binary",
-      "claude"
-    );
-    const buildFakeClaudeBinary = (usageLines) => `#!/bin/sh
-if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
-cat <<'EOF'
-{
-  "loggedIn": true,
-  "email": "trace@example.com",
-  "orgId": "org-1",
-  "orgName": "Trace Org",
-  "subscriptionType": "team"
-}
-EOF
-exit 0
-fi
-if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
-cat <<'EOF'
-${usageLines.join("\n")}
-EOF
-exit 0
-fi
-echo "unexpected args: $*" >&2
-exit 1
-`;
-
-    await writeExecutable(
-      cliBinary,
-      buildFakeClaudeBinary([
-        "Current session: 12% used · resets Jun 25, 12:30pm (UTC)",
-        "Current week (all models): 34% used · resets Jun 28, 12pm (UTC)"
-      ])
-    );
-    await fs.mkdir(path.dirname(vscodeMissingBinary), { recursive: true });
-    await writeExecutable(
-      vscodeBinary,
-      buildFakeClaudeBinary([
-        "Current session: 56% used · resets Jun 25, 1:30pm (UTC)",
-        "Current week (all models): 78% used · resets Jun 29, 3pm (UTC)"
-      ])
-    );
-
-    const logs = [];
-    const traceLogger = {
-      log(message) {
-        logs.push(message);
-      }
-    };
-
-    await new ClaudeUsageProvider({ root }).getStats({ traceLogger });
-
-    const combinedLogs = logs.join("\n");
-    assert.equal(combinedLogs.includes(`[Claude] Session root candidate ~/.claude/projects -> ${path.join(root, ".claude", "projects")} (exists).`), true);
-    assert.equal(combinedLogs.includes("[Claude] Session file trace-project/mixed.jsonl: lines=2 malformed=0 assistantUsageEvents=2 matchingEvents=2 entrypoints=claude-vscode:1, sdk-cli:1"), true);
-    assert.equal(combinedLogs.includes(`[Claude] Checked ${vscodeMissingBinary} -> failure (`), true);
-    assert.equal(combinedLogs.includes(`[Claude] Checked ${vscodeBinary} -> success.`), true);
-    assert.equal(combinedLogs.includes(`[Claude] Binary detection result: found ${vscodeBinary}.`), true);
-    assert.equal(combinedLogs.includes(`[Claude] Checked ${cliBinary} -> success.`), false);
-    assert.equal(combinedLogs.includes("[Claude] Usage returned:\nCurrent session: 56% used"), true);
-    assert.equal(combinedLogs.includes("Current week (all models): 78% used"), true);
-    assert.equal(combinedLogs.includes("[Claude] Live window primary/session: used=56%"), true);
-  });
-});
-
-test("ClaudeUsageProvider falls back to direct Claude binaries when VSCode extension binaries are unavailable", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "trace-project/cli-fallback.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-25T09:00:00.000Z",
-        requestId: "req-trace-cli-only",
-        messageId: "msg-trace-cli-only",
-        entrypoint: "cli",
-        model: "claude-sonnet-4-5",
-        inputTokens: 70,
-        outputTokens: 7
-      })
-    ]);
-    const cliBinary = path.join(root, ".local", "bin", "claude");
-    const vscodeMissingBinary = path.join(
-      root,
-      ".vscode",
-      "extensions",
-      "anthropic.claude-code-2.1.191-linux-x64",
-      "resources",
-      "native-binary",
-      "claude"
-    );
-
-    await fs.mkdir(path.dirname(vscodeMissingBinary), { recursive: true });
-    await writeExecutable(
-      cliBinary,
-      `#!/bin/sh
-if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
-cat <<'EOF'
-{
-  "loggedIn": true,
-  "email": "trace@example.com",
-  "orgId": "org-1",
-  "orgName": "Trace Org",
-  "subscriptionType": "team"
-}
-EOF
-exit 0
-fi
-if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
-cat <<'EOF'
-Current session: 12% used · resets Jun 25, 12:30pm (UTC)
-Current week (all models): 34% used · resets Jun 28, 12pm (UTC)
-EOF
-exit 0
-fi
-echo "unexpected args: $*" >&2
-exit 1
-`
-    );
-
-    const logs = [];
-    const traceLogger = {
-      log(message) {
-        logs.push(message);
-      }
-    };
-
-    await new ClaudeUsageProvider({ root }).getStats({ traceLogger });
-
-    const combinedLogs = logs.join("\n");
-    assert.equal(combinedLogs.includes(`[Claude] Checked ${vscodeMissingBinary} -> failure (`), true);
-    assert.equal(combinedLogs.includes(`[Claude] Checked ${cliBinary} -> success.`), true);
-    assert.equal(combinedLogs.includes(`[Claude] Binary detection result: found ${cliBinary}.`), true);
-    assert.equal(combinedLogs.includes("[Claude] Usage returned:\nCurrent session: 12% used"), true);
-  });
-});
-
-test("ClaudeUsageProvider forces TZ=UTC for Claude command execution", async () => {
-  await withTempRoot(async (root) => {
-    await writeClaudeSession(root, "sample-project/kyiv-session.jsonl", [
-      claudeAssistantEvent({
-        timestamp: "2026-06-25T15:30:00.000Z",
-        requestId: "req-kyiv-session",
-        messageId: "msg-kyiv-session",
-        entrypoint: "claude-vscode",
-        model: "claude-sonnet-4-6",
-        inputTokens: 120,
-        outputTokens: 12
-      }),
-      claudeAssistantEvent({
-        timestamp: "2026-06-24T10:00:00.000Z",
-        requestId: "req-kyiv-week",
-        messageId: "msg-kyiv-week",
-        entrypoint: "claude-vscode",
-        model: "claude-opus-4-8",
-        inputTokens: 80,
-        outputTokens: 8
-      })
-    ]);
-
-    await writeClaudeCredentials(root, {
-      subscriptionType: "team",
-      rateLimitTier: "default_claude_max_5x"
-    });
-
-    const vscodeBinary = path.join(
-      root,
-      ".vscode",
-      "extensions",
-      "anthropic.claude-code-2.1.191-linux-x64",
-      "resources",
-      "native-binary",
-      "claude"
-    );
-    await writeExecutable(
-      vscodeBinary,
-      `#!/bin/sh
-if [ "$TZ" != "UTC" ]; then
-  echo "TZ was not forced to UTC: ${"$"}TZ" >&2
-  exit 1
-fi
-if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
-cat <<'EOF'
-{
-  "loggedIn": true,
-  "email": "kyiv@example.com",
-  "orgId": "org-kyiv",
-  "orgName": "Kyiv Org",
-  "subscriptionType": "team"
-}
-EOF
-exit 0
-fi
-if [ "$1" = "-p" ] && [ "$2" = "/usage" ]; then
-cat <<'EOF'
-Current session: 26% used · resets Jun 25, 6:50pm (UTC)
-Current week (all models): 34% used · resets Jun 28, 8pm (UTC)
-EOF
-exit 0
-fi
-echo "unexpected args: ${"$"}*" >&2
-exit 1
-`
-    );
+    let usageReads = 0;
 
     const stats = await new ClaudeUsageProvider({
       root,
-      now: () => new Date("2026-06-25T14:19:42.154Z")
+      readUsageCommandOutput: async () => {
+        usageReads += 1;
+        return "";
+      },
+      now: () => new Date("2026-06-25T10:00:00.000Z")
     }).getStats();
 
-    assert.equal(stats.primaryLimitWindows.length, 1);
-    assert.equal(stats.primaryLimitWindows[0].planType, "team|default_claude_max_5x");
-    assert.equal(stats.primaryLimitWindows[0].minUsedPercent, 26);
-    assert.equal(stats.primaryLimitWindows[0].maxUsedPercent, 26);
-    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 120);
-    assert.equal(stats.primaryLimitWindows[0].totals.outputTokens, 12);
-    assert.equal(stats.secondaryLimitWindows.length, 1);
-    assert.equal(stats.secondaryLimitWindows[0].planType, "team|default_claude_max_5x");
-    assert.equal(stats.secondaryLimitWindows[0].minUsedPercent, 34);
-    assert.equal(stats.secondaryLimitWindows[0].maxUsedPercent, 34);
-    assert.equal(stats.secondaryLimitWindows[0].totals.inputTokens, 200);
-    assert.equal(stats.secondaryLimitWindows[0].totals.outputTokens, 20);
+    assert.equal(stats.summary.tokenEvents, 1);
+    assert.equal(usageReads, 0);
+    assert.deepEqual(stats.primaryLimitWindows, []);
+    assert.deepEqual(stats.secondaryLimitWindows, []);
+    assert.equal(stats.analytics.userIdHash, null);
+  });
+});
+
+test("ClaudeUsageProvider asks the claude binary on PATH for usage with the get_usage control request", async () => {
+  await withTempRoot(async (root) => {
+    await writeClaudeAccount(root);
+    const binDir = path.join(root, "bin");
+    const usageResponse = await claudeUsageOutput(claudeLimit("session", 7.5, "2026-06-25T12:30:00+00:00"))();
+    await writeExecutable(
+      path.join(binDir, "claude"),
+      [
+        "#!/bin/sh",
+        `printf '%s' "$*" > "${binDir}/args.txt"`,
+        `cat > "${binDir}/stdin.txt"`,
+        `printf '%s\\n' '${usageResponse}'`
+      ].join("\n")
+    );
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+    let stats;
+    try {
+      stats = await new ClaudeUsageProvider({ root, now: () => new Date("2026-06-25T10:00:00.000Z") }).getStats();
+    } finally {
+      process.env.PATH = originalPath;
+    }
+
+    assert.equal(
+      await fs.readFile(path.join(binDir, "args.txt"), "utf8"),
+      "-p --input-format stream-json --output-format stream-json --verbose --no-session-persistence"
+    );
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(binDir, "stdin.txt"), "utf8")), {
+      type: "control_request",
+      request_id: "letmecode-usage",
+      request: { subtype: "get_usage", skip_behaviors: true }
+    });
+    assert.equal(stats.primaryLimitWindows[0].maxUsedPercent, 7.5);
   });
 });
 
@@ -4076,7 +3598,9 @@ test("ClaudeUsageProvider finds Linux Claude sessions under ~/.config/claude/pro
 test("ClaudeUsageProvider traces Linux Claude limits from shared Claude transcripts", async () => {
   await withTempRoot(async (root) => {
     const sessionsRoot = path.join(root, ".config", "claude", "projects");
+    await writeClaudeAccount(root);
     await writeClaudeSessionAt(sessionsRoot, "ubuntu-cli/session.jsonl", [
+      claudeSessionOwner(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T18:00:00.000Z",
         requestId: "req-linux-vscode-only",
@@ -4096,19 +3620,10 @@ test("ClaudeUsageProvider traces Linux Claude limits from shared Claude transcri
     };
     const stats = await new ClaudeUsageProvider({
       root,
-      readUsageCommandOutput: async () =>
-        [
-          "Current session: 44% used · resets Jun 25, 8pm (UTC)",
-          "Current week (all models): 6% used · resets Jul 2, 3pm (UTC)"
-        ].join("\n"),
-      readAuthStatusOutput: async () =>
-        JSON.stringify({
-          loggedIn: true,
-          email: "linux@example.com",
-          orgId: "org-linux",
-          orgName: "Linux Org",
-          subscriptionType: "team"
-        }),
+      readUsageCommandOutput: claudeUsageOutput(
+        claudeLimit("session", 44, "2026-06-25T20:00:00+00:00"),
+        claudeLimit("weekly_all", 6, "2026-07-02T15:00:00+00:00")
+      ),
       now: () => new Date("2026-06-25T19:15:00.000Z")
     }).getStats({ traceLogger });
 
@@ -4120,9 +3635,9 @@ test("ClaudeUsageProvider traces Linux Claude limits from shared Claude transcri
 
     const combinedLogs = logs.join("\n");
     assert.equal(combinedLogs.includes(`[Claude] Session root candidate ~/.config/claude/projects -> ${sessionsRoot} (exists).`), true);
-    assert.equal(combinedLogs.includes("[Claude] Session file ubuntu-cli/session.jsonl: lines=1 malformed=0 assistantUsageEvents=1 matchingEvents=1 entrypoints=claude-vscode:1"), true);
-    assert.equal(combinedLogs.includes("[Claude] Live window primary/session: used=44%"), true);
-    assert.equal(combinedLogs.includes("matchedEvents=1 input=120 output=12"), true);
+    assert.equal(combinedLogs.includes("[Claude] Session file ubuntu-cli/session.jsonl: lines=2 malformed=0 assistantUsageEvents=1 entrypoints=claude-vscode:1"), true);
+    assert.equal(combinedLogs.includes("[Claude] Plan team|default_claude_max_5x usage limits: "), true);
+    assert.equal(combinedLogs.includes("[Claude] Live window session: 0% -> 44% pairedFrom=2026-06-25T15:00:00Z events=1"), true);
   });
 });
 
@@ -4154,7 +3669,9 @@ test("ClaudeUsageProvider accepts a root that already points at a raw Claude pro
 
 test("ClaudeUsageProvider aggregates generic cli Linux sessions regardless of IDE hints", async () => {
   await withTempRoot(async (root) => {
+    await writeClaudeAccount(root);
     await writeClaudeSession(root, "sample-project/linux-cli-terminal.jsonl", [
+      claudeSessionOwner(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T08:00:00.000Z",
         requestId: "req-linux-cli-terminal",
@@ -4196,22 +3713,10 @@ test("ClaudeUsageProvider aggregates generic cli Linux sessions regardless of ID
       })
     ]);
 
-    const readUsageCommandOutput = async () => "Current session: 26% used · resets Jun 25, 12pm (UTC)";
-    const readAuthStatusOutput = async () =>
-      JSON.stringify({
-        loggedIn: true,
-        email: "linux-cli@example.com",
-        orgId: "org-linux-cli",
-        orgName: "Linux CLI Org",
-        subscriptionType: "team"
-      });
-    const now = () => new Date("2026-06-25T10:00:00.000Z");
-
     const stats = await new ClaudeUsageProvider({
       root,
-      readUsageCommandOutput,
-      readAuthStatusOutput,
-      now
+      readUsageCommandOutput: claudeUsageOutput(claudeLimit("session", 26, "2026-06-25T12:00:00+00:00")),
+      now: () => new Date("2026-06-25T10:00:00.000Z")
     }).getStats();
     assert.equal(stats.summary.tokenEvents, 3);
     assert.equal(stats.summary.totals.inputTokens, 220);
@@ -4599,7 +4104,7 @@ test("buildAnonymousUsagePayload wraps reports in a data array", async () => {
   assert.equal("input_cache_w1h" in payload.data[0].usage_raw["gpt-5.5"], true);
 });
 
-test("buildAnonymousUsagePayload skips windows whose percentage restarted mid-window", async () => {
+test("buildAnonymousUsagePayload reports paired windows above zero and cumulative windows above three percent", async () => {
   const totals = (overrides = {}) => ({
     inputTokens: 0,
     outputTokens: 0,
@@ -4613,22 +4118,22 @@ test("buildAnonymousUsagePayload skips windows whose percentage restarted mid-wi
     eventCount: 0,
     ...overrides
   });
-  const week = (overrides = {}) => ({
+  const week = (measuredUsedPercent, pairedUsageStartUtcIso) => ({
     scope: "secondary",
     planType: "pro|default_claude_ai",
-    limitId: "current-week",
+    limitId: "weekly_all",
     windowMinutes: 10080,
     startTimeUtcIso: "2026-06-23T13:00:00Z",
     endTimeUtcIso: "2026-06-30T13:00:00Z",
-    firstSeenUtcIso: "2026-06-25T18:00:00Z",
+    firstSeenUtcIso: pairedUsageStartUtcIso ?? "2026-06-23T13:00:00Z",
     lastSeenUtcIso: "2026-06-25T19:00:00Z",
-    minUsedPercent: 40,
+    minUsedPercent: 0,
     maxUsedPercent: 40,
-    measuredUsedPercent: 40,
+    measuredUsedPercent,
+    pairedUsageStartUtcIso,
     totals: totals({ inputTokens: 40, estimatedCredits: 5, eventCount: 1 }),
     modelUsage: [],
-    eventCount: 1,
-    ...overrides
+    eventCount: 1
   });
 
   const reports = await buildAnonymousUsageReports([
@@ -4649,21 +4154,23 @@ test("buildAnonymousUsagePayload skips windows whose percentage restarted mid-wi
       dayUsage: [],
       primaryLimitWindows: [],
       secondaryLimitWindows: [
-        week({ limitId: "restarted-week", pairedUsageStartUtcIso: "2026-06-25T18:00:00Z" }),
-        week({ limitId: "intact-week" })
+        week(2, "2026-06-25T18:00:00Z"),
+        week(null, "2026-06-25T18:10:00Z"),
+        week(2, undefined),
+        week(40, undefined)
       ],
       warnings: [],
       analytics: { agentName: "Claude", userIdHash: "hash" }
     }
   ]);
 
-  // The percentage of the restarted week covers usage the report cannot carry.
   assert.deepEqual(
-    reports.map((report) => report.limit_class),
-    ["All"]
+    reports.map((report) => [report.used_percents, report.paired_from_utc_iso]),
+    [
+      [2, "2026-06-25T18:00:00Z"],
+      [40, undefined]
+    ]
   );
-  assert.equal(reports.length, 1);
-  assert.equal(reports[0].value_dollars > 0, true);
 });
 
 test("buildAnonymousUsagePayload skips windows at or below three percent usage", async () => {

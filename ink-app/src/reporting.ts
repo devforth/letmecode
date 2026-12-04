@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LimitWindowRow, ModelUsageRow, ProviderStats } from "./providers/index.js";
-import { isPartialUsagePairing, resolveMeasuredUsedPercent } from "./providers/limits.js";
+import { resolveMeasuredUsedPercent } from "./providers/limits.js";
 
 const REPORTING_ENDPOINT = "https://devforth.io/admin/api/report_ussage_anonymous";
 const CREDIT_TO_DOLLARS = 0.01;
@@ -45,6 +45,7 @@ export type AnonymousUsageReport = {
   window_duration_seconds: number;
   window_start_utc_iso: string;
   window_end_utc_iso: string;
+  paired_from_utc_iso?: string;
   used_percents: number;
   used_exhausted: boolean;
   value_dollars: number;
@@ -99,6 +100,7 @@ function buildAnonymousUsageReport(
     window_duration_seconds: window.windowMinutes * 60,
     window_start_utc_iso: window.startTimeUtcIso,
     window_end_utc_iso: window.endTimeUtcIso,
+    paired_from_utc_iso: window.pairedUsageStartUtcIso,
     used_percents: resolveReportedUsedPercents(window),
     used_exhausted: window.maxUsedPercent >= 100,
     value_dollars: roundDollars(window.totals.estimatedCredits * CREDIT_TO_DOLLARS),
@@ -234,10 +236,7 @@ function resolveReportedUsedPercents(window: LimitWindowRow): number {
 function shouldReportUsageWindow(window: LimitWindowRow): boolean {
   return (
     window.totals.estimatedCreditsStatus !== "unavailable" &&
-    // A window whose percentage restarted mid-window pairs a full percentage
-    // with partial dollars, which would skew every aggregate built from it.
-    !isPartialUsagePairing(window) &&
-    resolveReportedUsedPercents(window) > SKIP_REPORT_USED_PERCENTS
+    resolveReportedUsedPercents(window) > (window.pairedUsageStartUtcIso ? 0 : SKIP_REPORT_USED_PERCENTS)
   );
 }
 
