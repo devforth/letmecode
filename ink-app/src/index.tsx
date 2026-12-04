@@ -148,8 +148,8 @@ function App(props: {
         })
       );
 
-      if (!cancelled && props.usageReportingEnabled) {
-        void reportAnonymousUsage(readyStats(states)).catch(() => {});
+      if (!cancelled) {
+        void reportUsage(readyStats(states), props.usageReportingEnabled).catch(() => {});
       }
     };
 
@@ -1835,8 +1835,26 @@ export function main(argv: string[] = process.argv.slice(2)): void {
 
 async function runReport(statsOptions: ProviderStatsOptions, usageReportingEnabled: boolean): Promise<void> {
   const states = await Promise.all(createProviders().map((provider) => loadProviderState(provider, statsOptions)));
-  if (usageReportingEnabled) {
-    await reportAnonymousUsage(readyStats(states));
+  for (const state of states) {
+    const messages = state.status === "error" ? [state.errorMessage] : state.status === "ready" ? state.stats.warnings : [];
+    for (const message of messages) {
+      console.error(`${state.provider.label}: ${message}`);
+    }
+    if (state.status === "error") {
+      process.exitCode = 1;
+    }
+  }
+  await reportUsage(readyStats(states), usageReportingEnabled);
+}
+
+async function reportUsage(stats: ProviderStats[], usageReportingEnabled: boolean): Promise<void> {
+  let reportedWindows: LimitWindowRow[] = [];
+  try {
+    if (usageReportingEnabled) {
+      reportedWindows = await reportAnonymousUsage(stats);
+    }
+  } finally {
+    await Promise.all(stats.map((entry) => entry.saveLimitBaselines?.(reportedWindows)));
   }
 }
 

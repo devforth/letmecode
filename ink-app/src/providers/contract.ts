@@ -70,6 +70,7 @@ export type ProviderSummary = {
 export type ProviderAnalytics = {
   agentName: string;
   userIdHash: string | null;
+  reportMetadata?: Record<string, unknown>;
 };
 
 export type ProviderTraceLogger = {
@@ -85,6 +86,7 @@ export type ProviderStats = {
   primaryLimitWindows: LimitWindowRow[];
   secondaryLimitWindows: LimitWindowRow[];
   warnings: string[];
+  saveLimitBaselines?: (reportedWindows: LimitWindowRow[]) => Promise<void>;
   analytics?: ProviderAnalytics;
 };
 

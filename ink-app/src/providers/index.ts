@@ -1,4 +1,4 @@
-import { ClaudeUsageProvider } from "./claude.js";
+import { ClaudeUsageProvider, readWslWindowsHome } from "./claude.js";
 import { CodexUsageProvider } from "./codex.js";
 import { CopilotUsageProvider } from "./copilot.js";
 import { AntigravityUsageProvider } from "./antigravity.js";
@@ -7,7 +7,7 @@ import type { UsageProviderBase } from "./contract.js";
 export function createProviders(): UsageProviderBase[] {
   return [
     new CodexUsageProvider(),
-    new ClaudeUsageProvider(),
+    new ClaudeUsageProvider({ readWindowsHome: readWslWindowsHome }),
     new CopilotUsageProvider(),
     new AntigravityUsageProvider()
   ];

@@ -47,6 +47,16 @@ const CLAUDE_ORGANIZATION_TYPE_PREFIX = /^claude_/;
 const SCOPED_MODEL_ONLY_SUFFIX = /\s+only$/;
 const NON_SLUG_CHARACTERS = /[^a-z0-9]+/g;
 const CLAUDE_GET_USAGE_REQUEST = `${JSON.stringify({ type: "control_request", request_id: "letmecode-usage", request: { subtype: "get_usage", skip_behaviors: true } })}\n`;
+const CLAUDE_BINARY_NAME = process.platform === "win32" ? "claude.exe" : "claude";
+const CLAUDE_MACOS_BUNDLE_BINARY = path.join("claude.app", "Contents", "MacOS", "claude");
+const VSCODE_CLAUDE_EXTENSION_PREFIX = "anthropic.claude-code-";
+const VSCODE_EXTENSION_ROOTS = [".vscode", ".vscode-server", ".vscode-server-insiders"];
+const CLAUDE_DESKTOP_PACKAGED_DATA_ROOT = path.join("AppData", "Local", "Claude-Data");
+const CLAUDE_DESKTOP_DATA_DIRS = [
+  path.join("Library", "Application Support", "Claude"),
+  path.join(".config", "Claude"),
+  path.join("AppData", "Roaming", "Claude")
+];
 
 type ClaudeUsage = {
   inputTokens: number;
@@ -68,10 +78,19 @@ type ParseTotals = {
 
 type ClaudeUsageProviderOptions = {
   root?: string;
-  id?: string;
-  label?: string;
-  readUsageCommandOutput?: () => Promise<string>;
+  readWindowsHome?: () => Promise<string | undefined>;
+  readUsageCommandOutput?: (traceLogger?: ProviderTraceLogger) => Promise<string>;
   now?: () => Date;
+};
+
+type ClaudeCreditsTable = {
+  fiveHourCredits: Record<string, number>;
+  creditsPerMillionTokens: Record<string, number>;
+};
+
+type ClaudeConfig = {
+  oauthAccount?: ClaudeOauthAccount;
+  cachedGrowthBookFeatures?: { tengu_amber_tally?: ClaudeCreditsTable };
 };
 
 type ClaudeOauthAccount = {
@@ -88,22 +107,40 @@ type ClaudeSessionOwner = Pick<ClaudeOauthAccount, "accountUuid" | "organization
 
 type ClaudeUsageLimit = {
   kind: string;
-  percent: number;
-  percent_precise?: number;
+  percent_precise: number;
   resets_at: string | null;
-  scope?: { model?: { display_name: string } | null } | null;
+  scope: { model: { display_name: string } | null } | null;
+};
+
+type ClaudeRateLimits = {
+  limits: ClaudeUsageLimit[];
+  seven_day_breakdown: {
+    as_of: string;
+    window_started_at: string;
+    rows: Array<{ key: string; percent: number; percent_of_limit: number }>;
+  } | null;
+  weekly_scoped_shares: Array<{
+    limit_index: number;
+    used_percent_of_weekly: number;
+    allowance_percent_of_weekly: number;
+  }> | null;
 };
 
 type ClaudeUsageControlResponse = {
   type: string;
-  response?: { response?: { rate_limits: { limits: ClaudeUsageLimit[] | null } | null } };
+  response: { error?: string; response?: { rate_limits: ClaudeRateLimits | null } };
+};
+
+type ClaudeLimitWindow = {
+  window: LimitWindowRow;
+  baseline: ClaudeLimitSample | undefined;
+  sample: ClaudeLimitSample;
 };
 
 type ParsedUsageEvent = {
   sessionId: string;
+  ownerKey: string | undefined;
   entrypoint: string;
-  filePath: string;
-  lineNumber: number;
   usageKeys: string[];
   usageSignature: string;
   timestampMs: number;
@@ -133,13 +170,15 @@ type ClaudeSessionsRootCandidate = {
 
 export class ClaudeUsageProvider extends UsageProviderBase {
   private readonly root: string;
-  private readonly readUsageCommandOutput: () => Promise<string>;
+  private readonly readWindowsHome: () => Promise<string | undefined>;
+  private readonly readUsageCommandOutput: (traceLogger?: ProviderTraceLogger) => Promise<string>;
   private readonly now: () => Date;
 
   constructor(options: ClaudeUsageProviderOptions = {}) {
-    super(options.id ?? "claude", options.label ?? "Claude");
+    super("claude", "Claude");
     this.root = path.resolve(options.root ?? os.homedir());
-    this.readUsageCommandOutput = options.readUsageCommandOutput ?? runClaudeUsageCommand;
+    this.readWindowsHome = options.readWindowsHome ?? (async () => undefined);
+    this.readUsageCommandOutput = options.readUsageCommandOutput ?? ((traceLogger) => runClaudeUsageCommand(this.root, traceLogger));
     this.now = options.now ?? (() => new Date());
   }
 
@@ -149,13 +188,20 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       options.traceLogger,
       `Starting stats collection with root=${this.root} (aggregating all Claude entrypoints).`
     );
-    const resolvedSessionsRoot = await resolveClaudeSessionsRoot(this.root, options.traceLogger);
-    const sessionsRoot = resolvedSessionsRoot.rootPath;
+    const warnings: string[] = [];
+    const windowsHome = await this.readWindowsHome().catch((error: unknown) => {
+      warnings.push(`Windows Claude transcripts are not counted: ${formatErrorMessage(error)}.`);
+      return undefined;
+    });
+    const sessionsRoots = await resolveClaudeSessionsRoots(
+      windowsHome ? [this.root, windowsHome] : [this.root],
+      options.traceLogger
+    );
     const agentName = normalizeAnalyticsAgentName(this.label);
-    const account = await readClaudeOauthAccount(this.root);
+    const config = await readClaudeConfig(this.root);
+    const account = config?.oauthAccount;
     const byModel = new Map<string, UsageTotals>();
     const byDay = createDailyUsageAggregates();
-    const warnings: string[] = [];
     const parsedEvents = createParsedUsageEventAccumulator();
     const parseTotals: ParseTotals = {
       filesScanned: 0,
@@ -164,17 +210,19 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       malformedLines: 0
     };
 
-    const parsedSessionFiles = await loadParsedClaudeSessionFiles(sessionsRoot, options.traceLogger);
+    const parsedSessionFiles = (
+      await Promise.all(sessionsRoots.map((root) => loadParsedClaudeSessionFiles(root.rootPath, options.traceLogger)))
+    ).flat();
     traceClaude(
       options.traceLogger,
-      `Loaded ${parsedSessionFiles.length} parsed session file(s) from ${sessionsRoot}.`
+      `Loaded ${parsedSessionFiles.length} parsed session file(s) from ${sessionsRoots.length} root(s).`
     );
 
     for (const file of parsedSessionFiles) {
       traceClaude(
         options.traceLogger,
         [
-          `Session file ${describeSessionFilePath(sessionsRoot, file.filePath)}:`,
+          `Session file ${file.filePath}:`,
           `lines=${file.linesRead}`,
           `malformed=${file.malformedLines}`,
           `assistantUsageEvents=${file.events.length}`,
@@ -207,12 +255,6 @@ export class ClaudeUsageProvider extends UsageProviderBase {
         `duplicateUsageKeyCollisions=${parsedEvents.duplicateUsageKeyCollisions}`
       ].join(" ")
     );
-    if (selectedEvents.length === 0 && parsedSessionFiles.length > 0) {
-      traceClaude(
-        options.traceLogger,
-        "No assistant usage events were found in the parsed Claude session files."
-      );
-    }
 
     let pricing = new Map<string, ModelPricing>();
     try {
@@ -260,31 +302,26 @@ export class ClaudeUsageProvider extends UsageProviderBase {
     }
 
     if (parsedSessionFiles.length === 0) {
-      warnings.push(`No Claude session files found under ${sessionsRoot}.`);
+      warnings.push(`No Claude session files found under ${describeRoots(sessionsRoots, "rootPath")}.`);
     }
 
     const summaryTotals = sumUsageTotals(modelUsage.map((row) => row.totals));
     const dayUsage = buildDailyUsageRows(byDay);
-    const usageOutput = account
-      ? await this.readUsageCommandOutput().catch((error: unknown) => {
-          traceClaude(options.traceLogger, `Usage command failed: ${formatErrorMessage(error)}.`);
-          return "";
+    const live = account
+      ? await this.readLiveLimits({
+          planId: claudePlanId(account),
+          accountKey: claudeAccountKey(account),
+          credits: config?.cachedGrowthBookFeatures?.tengu_amber_tally,
+          parsedSessionFiles,
+          selectedEvents,
+          now,
+          traceLogger: options.traceLogger
+        }).catch((error: unknown) => {
+          warnings.push(`Claude plan limits are unavailable: ${formatErrorMessage(error)}.`);
+          return undefined;
         })
-      : "";
-    const ownerBySessionId = new Map(parsedSessionFiles.flatMap((file) => file.owners));
-    const limitWindows =
-      account && usageOutput
-        ? await buildLiveLimitWindows({
-            root: this.root,
-            planId: claudePlanId(account),
-            usageOutput,
-            events: selectedEvents.filter(
-              (event) => ownerBySessionId.get(event.sessionId) === claudeAccountKey(account)
-            ),
-            now,
-            traceLogger: options.traceLogger
-          })
-        : [];
+      : undefined;
+    const limitWindows = live?.windows.map((entry) => entry.window) ?? [];
     const primaryLimitWindows = limitWindows.filter((window) => window.scope === "primary");
     const secondaryLimitWindows = limitWindows.filter((window) => window.scope === "secondary");
 
@@ -315,20 +352,59 @@ export class ClaudeUsageProvider extends UsageProviderBase {
         totals: summaryTotals,
         distinctModels: modelUsage.map((row) => row.modelId),
         distinctPlanTypes: [],
-        rootLabel: resolvedSessionsRoot.rootLabel,
-        rootPath: sessionsRoot
+        rootLabel: describeRoots(sessionsRoots, "rootLabel"),
+        rootPath: describeRoots(sessionsRoots, "rootPath")
       },
       modelUsage,
       dayUsage,
       primaryLimitWindows,
       secondaryLimitWindows,
       warnings,
+      saveLimitBaselines: live
+        ? (reportedWindows) =>
+            writeClaudeLimitSamples(
+              this.root,
+              live.windows.flatMap((entry) => nextLimitBaseline(entry, reportedWindows.includes(entry.window)) ?? [])
+            )
+        : undefined,
       analytics: {
         agentName,
         userIdHash: account
           ? buildUserIdHash([agentName, account.emailAddress, account.organizationUuid, account.organizationName])
-          : null
+          : null,
+        reportMetadata: live?.metadata
       }
+    };
+  }
+
+  private async readLiveLimits(options: {
+    planId: string;
+    accountKey: string;
+    credits: ClaudeCreditsTable | undefined;
+    parsedSessionFiles: ParsedClaudeSessionFile[];
+    selectedEvents: ParsedUsageEvent[];
+    now: Date;
+    traceLogger?: ProviderTraceLogger;
+  }): Promise<{ windows: ClaudeLimitWindow[]; metadata: Record<string, unknown> }> {
+    const rateLimits = parseClaudeRateLimits(await this.readUsageCommandOutput(options.traceLogger));
+    const ownersBySessionId = groupSessionOwners(options.parsedSessionFiles);
+    const ownerKeys = options.selectedEvents.map((event) => event.ownerKey ?? uniqueSessionOwner(ownersBySessionId, event.sessionId));
+    const accountEvents = options.selectedEvents.filter((_, index) => ownerKeys[index] === options.accountKey);
+    const unownedEvents = ownerKeys.filter((ownerKey) => ownerKey === undefined).length;
+    traceClaude(
+      options.traceLogger,
+      `Account events=${accountEvents.length} unowned=${unownedEvents} otherAccounts=${ownerKeys.length - accountEvents.length - unownedEvents}`
+    );
+    return {
+      windows: await buildLiveLimitWindows({
+        root: this.root,
+        planId: options.planId,
+        limits: rateLimits.limits,
+        events: accountEvents,
+        now: options.now,
+        traceLogger: options.traceLogger
+      }),
+      metadata: buildClaudeReportMetadata(rateLimits, options.credits)
     };
   }
 }
@@ -424,13 +500,12 @@ function isSessionFile(filePath: string): boolean {
   return filePath.endsWith(".jsonl");
 }
 
-async function resolveClaudeSessionsRoot(
-  root: string,
+async function resolveClaudeSessionsRoots(
+  homes: string[],
   traceLogger?: ProviderTraceLogger
-): Promise<ClaudeSessionsRootCandidate> {
-  const candidates = buildClaudeSessionsRootCandidates(root);
-  traceClaude(traceLogger, `Checking ${candidates.length} Claude session root candidate(s).`);
-
+): Promise<ClaudeSessionsRootCandidate[]> {
+  const candidates = homes.flatMap(buildClaudeSessionsRootCandidates);
+  const existing: ClaudeSessionsRootCandidate[] = [];
   for (const candidate of candidates) {
     const exists = await isDirectory(candidate.rootPath);
     traceClaude(
@@ -438,23 +513,25 @@ async function resolveClaudeSessionsRoot(
       `Session root candidate ${candidate.rootLabel} -> ${candidate.rootPath} (${exists ? "exists" : "missing"}).`
     );
     if (exists) {
-      traceClaude(
-        traceLogger,
-        `Selected session root ${candidate.rootLabel} -> ${candidate.rootPath}.`
-      );
-      return candidate;
+      existing.push(candidate);
     }
   }
 
-  const fallbackCandidate = candidates[0] ?? {
-    rootLabel: "~/.claude/projects",
-    rootPath: path.join(path.resolve(root), ".claude", "projects")
-  };
-  traceClaude(
-    traceLogger,
-    `No session root candidate exists yet; defaulting to ${fallbackCandidate.rootLabel} -> ${fallbackCandidate.rootPath}.`
-  );
-  return fallbackCandidate;
+  return existing.length > 0 ? existing : candidates.slice(0, 1);
+}
+
+function describeRoots(roots: ClaudeSessionsRootCandidate[], key: keyof ClaudeSessionsRootCandidate): string {
+  return roots.map((root) => root[key]).join(", ");
+}
+
+export async function readWslWindowsHome(): Promise<string | undefined> {
+  if (!process.env.WSL_DISTRO_NAME) {
+    return undefined;
+  }
+
+  const { stdout: windowsHome } = await execFileAsync("cmd.exe", ["/c", "echo %USERPROFILE%"], { encoding: "utf8", timeout: 10_000 });
+  const { stdout } = await execFileAsync("wslpath", ["-u", windowsHome.trim()], { encoding: "utf8", timeout: 10_000 });
+  return stdout.trim();
 }
 
 function buildClaudeSessionsRootCandidates(root: string): ClaudeSessionsRootCandidate[] {
@@ -577,6 +654,7 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
   let malformedLines = 0;
   const events: ParsedUsageEvent[] = [];
   const owners: Array<[string, string]> = [];
+  let ownerKey: string | undefined;
 
   for await (const line of lineReader) {
     linesRead += 1;
@@ -593,7 +671,8 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
     }
 
     if (payloadObject.type === "session-owner") {
-      owners.push([String(payloadObject.sessionId), claudeAccountKey(payloadObject as ClaudeSessionOwner)]);
+      ownerKey = claudeAccountKey(payloadObject as ClaudeSessionOwner);
+      owners.push([String(payloadObject.sessionId), ownerKey]);
       continue;
     }
 
@@ -612,13 +691,12 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
     const eventTimeMs = Date.parse(String(payloadObject.timestamp ?? ""));
     const entrypoint = typeof payloadObject.entrypoint === "string" ? payloadObject.entrypoint : "";
     const normalizedUsage = normalizeUsage(usage);
-    const usageKeys = buildUsageEventKeys(payloadObject, message);
+    const usageKeys = [`${sessionId}|request:${String(payloadObject.requestId)}`, `${sessionId}|message:${String(message?.id)}`];
     const usageSignature = buildUsageSignature(sessionId, modelId, normalizedUsage);
     events.push({
       sessionId,
+      ownerKey,
       entrypoint,
-      filePath,
-      lineNumber: linesRead,
       usageKeys,
       usageSignature,
       timestampMs: eventTimeMs,
@@ -659,17 +737,6 @@ function isCurrentClaudeUsageEvent(
   );
 }
 
-function buildUsageEventKeys(payloadObject: Record<string, unknown>, message: Record<string, unknown> | null): string[] {
-  const sessionId = String(payloadObject.sessionId ?? "");
-  const requestId = typeof payloadObject.requestId === "string" ? payloadObject.requestId : "";
-  const messageId = typeof message?.id === "string" ? message.id : "";
-
-  return [...new Set([
-    requestId ? `${sessionId}|request:${requestId}` : "",
-    messageId ? `${sessionId}|message:${messageId}` : ""
-  ].filter(Boolean))];
-}
-
 function buildUsageSignature(sessionId: string, modelId: string, usage: ClaudeUsage): string {
   return [
     sessionId,
@@ -694,35 +761,31 @@ function createParsedUsageEventAccumulator(): ParsedUsageEventAccumulator {
 }
 
 function recordParsedUsageEvent(parsedEvents: ParsedUsageEventAccumulator, event: ParsedUsageEvent): void {
-  if (event.usageKeys.length > 0) {
-    const previousMatches = [...new Set(
-      event.usageKeys
-        .map((usageKey) => parsedEvents.keyedEvents.get(usageKey))
-        .filter((candidate): candidate is ParsedUsageEvent => Boolean(candidate))
-    )];
-    if (previousMatches.length === 0) {
-      for (const usageKey of event.usageKeys) {
-        parsedEvents.keyedEvents.set(usageKey, event);
-      }
-      return;
-    }
-
-    parsedEvents.duplicateUsageKeys += 1;
-    const distinctUsageSignatures = new Set([
-      event.usageSignature,
-      ...previousMatches.map((candidate) => candidate.usageSignature)
-    ]);
-    if (distinctUsageSignatures.size > 1) {
-      parsedEvents.duplicateUsageKeyCollisions += 1;
-    }
-
-    const mergedEvent = previousMatches.reduce(mergeParsedUsageEvents, event);
-    for (const usageKey of mergedEvent.usageKeys) {
-      parsedEvents.keyedEvents.set(usageKey, mergedEvent);
+  const previousMatches = [...new Set(
+    event.usageKeys
+      .map((usageKey) => parsedEvents.keyedEvents.get(usageKey))
+      .filter((candidate): candidate is ParsedUsageEvent => Boolean(candidate))
+  )];
+  if (previousMatches.length === 0) {
+    for (const usageKey of event.usageKeys) {
+      parsedEvents.keyedEvents.set(usageKey, event);
     }
     return;
   }
 
+  parsedEvents.duplicateUsageKeys += 1;
+  const distinctUsageSignatures = new Set([
+    event.usageSignature,
+    ...previousMatches.map((candidate) => candidate.usageSignature)
+  ]);
+  if (distinctUsageSignatures.size > 1) {
+    parsedEvents.duplicateUsageKeyCollisions += 1;
+  }
+
+  const mergedEvent = previousMatches.reduce(mergeParsedUsageEvents, event);
+  for (const usageKey of mergedEvent.usageKeys) {
+    parsedEvents.keyedEvents.set(usageKey, mergedEvent);
+  }
 }
 
 function mergeParsedUsageEvents(previous: ParsedUsageEvent, next: ParsedUsageEvent): ParsedUsageEvent {
@@ -738,9 +801,8 @@ function mergeParsedUsageEvents(previous: ParsedUsageEvent, next: ParsedUsageEve
 
   return {
     sessionId: previous.sessionId,
+    ownerKey: primaryEvent.ownerKey ?? otherEvent.ownerKey,
     entrypoint: latestEvent.entrypoint || previous.entrypoint || next.entrypoint,
-    filePath: latestEvent.filePath,
-    lineNumber: latestEvent.lineNumber,
     usageKeys: [...new Set([...previous.usageKeys, ...next.usageKeys])],
     usageSignature: buildUsageSignature(previous.sessionId, modelId, usage),
     timestampMs: Math.max(normalizeTimestamp(previous.timestampMs), normalizeTimestamp(next.timestampMs)),
@@ -794,24 +856,7 @@ function traceClaude(traceLogger: ProviderTraceLogger | undefined, message: stri
 }
 
 function formatErrorMessage(error: unknown): string {
-  if (!error) {
-    return "Unknown error";
-  }
-
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-
-  return String(error);
-}
-
-function describeSessionFilePath(sessionsRoot: string, filePath: string): string {
-  const relativePath = path.relative(sessionsRoot, filePath);
-  if (!relativePath || relativePath.startsWith("..")) {
-    return filePath;
-  }
-
-  return relativePath;
+  return error instanceof Error ? error.message : String(error);
 }
 
 function summarizeEventCounts(values: Iterable<string>): string {
@@ -855,16 +900,34 @@ function claudePlanId(account: ClaudeOauthAccount): string {
   return `${subscriptionType}|${account.userRateLimitTier || account.organizationRateLimitTier}`;
 }
 
-async function readClaudeOauthAccount(root: string): Promise<ClaudeOauthAccount | null> {
-  const config: { oauthAccount?: ClaudeOauthAccount } | null = await fs.promises
+async function readClaudeConfig(root: string): Promise<ClaudeConfig | null> {
+  return fs.promises
     .readFile(path.join(root, ".claude.json"), "utf8")
-    .then((text) => JSON.parse(text), () => null);
-  return config?.oauthAccount ?? null;
+    .then((text) => JSON.parse(text) as ClaudeConfig, () => null);
 }
 
-async function runClaudeUsageCommand(): Promise<string> {
+function groupSessionOwners(files: ParsedClaudeSessionFile[]): Map<string, Set<string>> {
+  const ownersBySessionId = new Map<string, Set<string>>();
+  for (const [sessionId, ownerKey] of files.flatMap((file) => file.owners)) {
+    ownersBySessionId.set(sessionId, (ownersBySessionId.get(sessionId) ?? new Set()).add(ownerKey));
+  }
+  return ownersBySessionId;
+}
+
+function uniqueSessionOwner(ownersBySessionId: Map<string, Set<string>>, sessionId: string): string | undefined {
+  const owners = ownersBySessionId.get(sessionId);
+  return owners?.size === 1 ? [...owners][0] : undefined;
+}
+
+async function runClaudeUsageCommand(home: string, traceLogger?: ProviderTraceLogger): Promise<string> {
+  const binaryPath = await findClaudeBinary(home);
+  if (!binaryPath) {
+    throw new Error("Claude Code was not found on PATH, in VS Code extensions, ~/.local/bin, ~/bin or the Claude desktop app");
+  }
+
+  traceClaude(traceLogger, `Running get_usage with ${binaryPath}.`);
   const usageCommand = execFileAsync(
-    "claude",
+    binaryPath,
     ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
     {
       encoding: "utf8",
@@ -877,28 +940,116 @@ async function runClaudeUsageCommand(): Promise<string> {
   return (await usageCommand).stdout;
 }
 
-function parseClaudeUsageLimits(usageOutput: string): ClaudeUsageLimit[] {
-  const usageResponse = usageOutput
+async function findClaudeBinary(home: string): Promise<string | undefined> {
+  const candidates = [
+    ...(process.env.PATH ?? "").split(path.delimiter).filter(Boolean).map((directory) => path.join(directory, CLAUDE_BINARY_NAME)),
+    ...(await findVsCodeClaudeBinaries(home)),
+    path.join(home, ".local", "bin", CLAUDE_BINARY_NAME),
+    path.join(home, "bin", CLAUDE_BINARY_NAME),
+    ...(await findDesktopClaudeBinaries(home))
+  ];
+  for (const candidate of candidates) {
+    if (await isExecutableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+async function findVsCodeClaudeBinaries(home: string): Promise<string[]> {
+  const extensionDirectories = await Promise.all(
+    VSCODE_EXTENSION_ROOTS.map((root) => listSubdirectoriesNewestFirst(path.join(home, root, "extensions")))
+  );
+  return extensionDirectories
+    .flat()
+    .filter((directory) => path.basename(directory).startsWith(VSCODE_CLAUDE_EXTENSION_PREFIX))
+    .map((directory) => path.join(directory, "resources", "native-binary", CLAUDE_BINARY_NAME));
+}
+
+async function findDesktopClaudeBinaries(home: string): Promise<string[]> {
+  const dataDirectories = [
+    ...(await listSubdirectoriesNewestFirst(path.join(home, CLAUDE_DESKTOP_PACKAGED_DATA_ROOT))),
+    ...CLAUDE_DESKTOP_DATA_DIRS.map((directory) => path.join(home, directory))
+  ];
+  const versionDirectories = (
+    await Promise.all(dataDirectories.map((directory) => listSubdirectoriesNewestFirst(path.join(directory, "claude-code"))))
+  ).flat();
+  const buildDirectories = (await Promise.all(versionDirectories.map(listSubdirectoriesNewestFirst))).flat();
+  return [...buildDirectories, ...versionDirectories].flatMap((directory) => [
+    path.join(directory, CLAUDE_BINARY_NAME),
+    path.join(directory, CLAUDE_MACOS_BUNDLE_BINARY)
+  ]);
+}
+
+async function listSubdirectoriesNewestFirst(directory: string): Promise<string[]> {
+  const entries = await fs.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }))
+    .map((name) => path.join(directory, name));
+}
+
+async function isExecutableFile(filePath: string): Promise<boolean> {
+  return fs.promises.access(filePath, fs.constants.X_OK).then(
+    async () => (await fs.promises.stat(filePath)).isFile(),
+    () => false
+  );
+}
+
+function parseClaudeRateLimits(usageOutput: string): ClaudeRateLimits {
+  const response = usageOutput
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => JSON.parse(line) as ClaudeUsageControlResponse)
-    .find((message) => message.type === "control_response")?.response?.response;
-  return usageResponse?.rate_limits?.limits ?? [];
+    .find((message) => message.type === "control_response")?.response;
+  const rateLimits = response?.response?.rate_limits;
+  if (!rateLimits) {
+    throw new Error(`get_usage returned no rate limits${response?.error ? ` (${response.error})` : ""}`);
+  }
+  return rateLimits;
+}
+
+function buildClaudeReportMetadata(rateLimits: ClaudeRateLimits, credits: ClaudeCreditsTable | undefined): Record<string, unknown> {
+  const breakdown = rateLimits.seven_day_breakdown;
+  return {
+    limits: rateLimits.limits.map((limit) => ({
+      kind: limit.kind,
+      model: limit.scope?.model?.display_name,
+      percent: limit.percent_precise,
+      resets_at: limit.resets_at
+    })),
+    seven_day_breakdown: breakdown
+      ? {
+          as_of: breakdown.as_of,
+          window_started_at: breakdown.window_started_at,
+          rows: breakdown.rows.map(({ key, percent, percent_of_limit }) => ({ key, percent, percent_of_limit }))
+        }
+      : undefined,
+    weekly_scoped_shares: rateLimits.weekly_scoped_shares?.map(
+      ({ limit_index, used_percent_of_weekly, allowance_percent_of_weekly }) => ({
+        limit_index,
+        used_percent_of_weekly,
+        allowance_percent_of_weekly
+      })
+    ),
+    credits: credits
+      ? { five_hour_credits: credits.fiveHourCredits, credits_per_million_tokens: credits.creditsPerMillionTokens }
+      : undefined
+  };
 }
 
 async function buildLiveLimitWindows(options: {
   root: string;
   planId: string;
-  usageOutput: string;
+  limits: ClaudeUsageLimit[];
   events: ParsedUsageEvent[];
   now: Date;
   traceLogger?: ProviderTraceLogger;
-}): Promise<LimitWindowRow[]> {
-  const limits = parseClaudeUsageLimits(options.usageOutput);
-  traceClaude(options.traceLogger, `Plan ${options.planId} usage limits: ${JSON.stringify(limits)}`);
+}): Promise<ClaudeLimitWindow[]> {
+  traceClaude(options.traceLogger, `Plan ${options.planId} usage limits: ${JSON.stringify(options.limits)}`);
   const previousSamples = await readClaudeLimitSamples(options.root);
-  const samples: ClaudeLimitSample[] = [];
-  const windows = limits.flatMap((limit) => {
+  return options.limits.flatMap((limit) => {
     const modelName = limit.scope?.model?.display_name;
     if (!CLAUDE_LIMIT_WINDOW_MINUTES[limit.kind] || !limit.resets_at || (limit.kind === "weekly_scoped" && !modelName)) {
       return [];
@@ -909,7 +1060,7 @@ async function buildLiveLimitWindows(options: {
       limitId: modelName ? `${limit.kind}:${modelName}` : limit.kind,
       resetsAt: toUtcIso(Math.round(Date.parse(limit.resets_at) / 60_000) * 60_000),
       sampledAt: toUtcIso(options.now.getTime()),
-      percent: limit.percent_precise ?? limit.percent
+      percent: limit.percent_precise
     };
     const baseline = previousSamples.find(
       (previous) =>
@@ -917,16 +1068,22 @@ async function buildLiveLimitWindows(options: {
         previous.limitId === sample.limitId &&
         previous.resetsAt === sample.resetsAt
     );
-    samples.push(baseline?.percent === sample.percent ? baseline : sample);
     const window = buildLiveLimitWindowRow(limit.kind, modelName, sample, baseline, options.events);
     traceClaude(
       options.traceLogger,
       `Live window ${window.limitId}: ${window.minUsedPercent}% -> ${window.maxUsedPercent}% pairedFrom=${window.firstSeenUtcIso} events=${window.eventCount} credits=${window.totals.estimatedCredits}`
     );
-    return [window];
+    return [{ window, baseline, sample }];
   });
-  await writeClaudeLimitSamples(options.root, samples);
-  return windows;
+}
+
+function nextLimitBaseline({ window, baseline, sample }: ClaudeLimitWindow, reported: boolean): ClaudeLimitSample | undefined {
+  if (baseline?.percent === sample.percent) {
+    return baseline;
+  }
+
+  const awaitingReport = sample.percent > (baseline?.percent ?? 0) && window.eventCount > 0;
+  return reported || !awaitingReport ? sample : baseline;
 }
 
 function buildLiveLimitWindowRow(

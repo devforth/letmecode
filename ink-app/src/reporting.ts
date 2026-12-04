@@ -50,6 +50,7 @@ export type AnonymousUsageReport = {
   used_exhausted: boolean;
   value_dollars: number;
   usage_raw: UsageRawByModel;
+  metadata?: Record<string, unknown>;
   letmecode_version: string;
 };
 
@@ -57,27 +58,27 @@ export type AnonymousUsagePayload = {
   data: AnonymousUsageReport[];
 };
 
-export async function reportAnonymousUsage(statsList: ProviderStats[]): Promise<void> {
+export async function reportAnonymousUsage(statsList: ProviderStats[]): Promise<LimitWindowRow[]> {
   const payload = await buildAnonymousUsagePayload(statsList);
-  if (payload.data.length === 0) {
-    return;
+  if (payload.data.length > 0) {
+    await postJson(REPORTING_ENDPOINT, payload);
   }
 
-  await postJson(REPORTING_ENDPOINT, payload);
+  return statsList.flatMap(selectReportedWindows);
+}
+
+export function selectReportedWindows(stats: ProviderStats): LimitWindowRow[] {
+  return stats.analytics?.userIdHash
+    ? [...stats.primaryLimitWindows, ...stats.secondaryLimitWindows].filter(shouldReportUsageWindow)
+    : [];
 }
 
 export async function buildAnonymousUsageReports(statsList: ProviderStats[]): Promise<AnonymousUsageReport[]> {
   const letmecodeVersion = await readLetmecodeVersion();
 
-  return statsList.flatMap((stats) => {
-    if (!stats.analytics?.userIdHash) {
-      return [];
-    }
-
-    return [...stats.primaryLimitWindows, ...stats.secondaryLimitWindows]
-      .filter((window) => shouldReportUsageWindow(window))
-      .map((window) => buildAnonymousUsageReport(stats, window, letmecodeVersion));
-  });
+  return statsList.flatMap((stats) =>
+    selectReportedWindows(stats).map((window) => buildAnonymousUsageReport(stats, window, letmecodeVersion))
+  );
 }
 
 export async function buildAnonymousUsagePayload(statsList: ProviderStats[]): Promise<AnonymousUsagePayload> {
@@ -105,6 +106,7 @@ function buildAnonymousUsageReport(
     used_exhausted: window.maxUsedPercent >= 100,
     value_dollars: roundDollars(window.totals.estimatedCredits * CREDIT_TO_DOLLARS),
     usage_raw: buildUsageRaw(window.modelUsage),
+    metadata: stats.analytics?.reportMetadata,
     letmecode_version: letmecodeVersion
   };
 }

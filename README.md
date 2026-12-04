@@ -36,6 +36,8 @@ npx -y letmecode@latest -- --report
 
 `--report` samples usage once, sends the anonymous usage summary and exits, for scheduled runs. The dashboard does the same every 10 minutes while it is open.
 
+Claude plan limits are read through Claude Code (`claude` on PATH, the VS Code extension or the Claude desktop app). Under WSL, the Windows user's Claude Code transcripts are counted too.
+
 ## Providers
 
 - Codex
