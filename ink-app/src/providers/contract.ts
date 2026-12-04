@@ -86,6 +86,7 @@ export type ProviderStats = {
   primaryLimitWindows: LimitWindowRow[];
   secondaryLimitWindows: LimitWindowRow[];
   warnings: string[];
+  limitsFailed?: boolean;
   saveLimitBaselines?: (reportedWindows: LimitWindowRow[]) => Promise<void>;
   analytics?: ProviderAnalytics;
 };

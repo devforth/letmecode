@@ -1840,7 +1840,7 @@ async function runReport(statsOptions: ProviderStatsOptions, usageReportingEnabl
     for (const message of messages) {
       console.error(`${state.provider.label}: ${message}`);
     }
-    if (state.status === "error") {
+    if (state.status === "error" || (state.status === "ready" && state.stats.limitsFailed)) {
       process.exitCode = 1;
     }
   }

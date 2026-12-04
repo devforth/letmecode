@@ -307,6 +307,7 @@ export class ClaudeUsageProvider extends UsageProviderBase {
 
     const summaryTotals = sumUsageTotals(modelUsage.map((row) => row.totals));
     const dayUsage = buildDailyUsageRows(byDay);
+    let limitsFailed = false;
     const live = account
       ? await this.readLiveLimits({
           planId: claudePlanId(account),
@@ -318,6 +319,7 @@ export class ClaudeUsageProvider extends UsageProviderBase {
           traceLogger: options.traceLogger
         }).catch((error: unknown) => {
           warnings.push(`Claude plan limits are unavailable: ${formatErrorMessage(error)}.`);
+          limitsFailed = true;
           return undefined;
         })
       : undefined;
@@ -360,6 +362,7 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       primaryLimitWindows,
       secondaryLimitWindows,
       warnings,
+      limitsFailed,
       saveLimitBaselines: live
         ? (reportedWindows) =>
             writeClaudeLimitSamples(

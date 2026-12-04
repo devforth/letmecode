@@ -4614,6 +4614,7 @@ test("ClaudeUsageProvider warns instead of staying silent when get_usage fails",
       process.env.PATH = originalPath;
     }
     assert.match(missing.warnings.join("\n"), /Claude plan limits are unavailable: Claude Code was not found/);
+    assert.equal(missing.limitsFailed, true);
 
     const rejected = await new ClaudeUsageProvider({
       root,
@@ -4629,6 +4630,7 @@ test("ClaudeUsageProvider warns instead of staying silent when get_usage fails",
       ),
       true
     );
+    assert.equal(rejected.limitsFailed, true);
     assert.equal(rejected.saveLimitBaselines, undefined);
   });
 });
