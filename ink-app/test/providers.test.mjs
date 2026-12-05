@@ -2357,22 +2357,23 @@ test("CodexUsageProvider reports usage per logged service tier with the official
       turn(3, 18),
       turnContext("gpt-6-astra"),
       turn(4, 25),
-      turnContext("gpt-5.6-sol"),
-      turn(5, 26),
       turnContext("gpt-5.5"),
       codexThreadSettings("priority"),
+      turn(5, 28),
+      turnContext("gpt-5-mini"),
       turn(6, 30)
     ]);
 
     const stats = await new CodexUsageProvider({ root }).getStats();
-    assert.equal(stats.summary.tokenEvents, 6);
+    assert.equal(stats.summary.tokenEvents, 7);
+    assert.equal(stats.limitsFailed, false);
     const [report] = await buildAnonymousUsageReports([
       { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
     ]);
     const tokens = { output: 100_000, input_non_cache: 200_000, input_cache_w5m: 0, input_cache_w1h: 0, input_cache_read: 0 };
 
     assert.equal(report.used_percents, 20);
-    assert.equal(report.value_dollars, 60.4);
+    assert.equal(report.value_dollars, 60.85);
     assert.deepEqual(report.usage_raw, {
       "gpt-6.2-sol": {
         default: { price_multiplier: 1, ...tokens },
@@ -2380,8 +2381,91 @@ test("CodexUsageProvider reports usage per logged service tier with the official
         ultrafast: { price_multiplier: 3, ...tokens }
       },
       "gpt-6-astra": { ultrafast: { price_multiplier: 6, ...tokens } },
-      "gpt-5.5": { priority: { price_multiplier: 2.5, ...tokens } }
+      "gpt-5.5": { priority: { price_multiplier: 2.5, ...tokens } },
+      "gpt-5-mini": { priority: { price_multiplier: 1.8, ...tokens } }
     });
+  });
+});
+
+function codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage) {
+  return tokenEvent({
+    timestamp,
+    total: usage,
+    last: usage,
+    primary: { used_percent: usedPercent, window_minutes: 300, resets_at: Date.parse(resetsAt) / 1000 }
+  });
+}
+
+const codexServiceTierUsage = { input_tokens: 200_000, cached_input_tokens: 0, output_tokens: 100_000, total_tokens: 300_000 };
+
+test("CodexUsageProvider prices gpt-6.2 Ultrafast at the promotion rate until March 1, 2027 Pacific time", async () => {
+  await withTempRoot(async (root) => {
+    const turn = (timestamp, usedPercent, resetsAt) =>
+      codexServiceTierTurn(timestamp, usedPercent, resetsAt, codexServiceTierUsage);
+    await writeSession(root, "2027/03/01/ultrafast-promotion.jsonl", [
+      turnContext("gpt-6.2-sol"),
+      codexThreadSettings("ultrafast"),
+      turn("2027-03-01T07:58:00.000Z", 10, "2027-03-01T10:00:00Z"),
+      turn("2027-03-01T07:59:59.000Z", 15, "2027-03-01T10:00:00Z"),
+      turn("2027-03-01T10:01:00.000Z", 1, "2027-03-01T15:00:00Z"),
+      turn("2027-03-01T10:02:00.000Z", 6, "2027-03-01T15:00:00Z")
+    ]);
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    const reports = await buildAnonymousUsageReports([
+      { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
+    ]);
+
+    assert.deepEqual(
+      reports.map((report) => [report.window_start_utc_iso, report.value_dollars, report.usage_raw["gpt-6.2-sol"].ultrafast.price_multiplier]),
+      [
+        ["2027-03-01T10:00:00Z", 8.4, 6],
+        ["2027-03-01T05:00:00Z", 4.2, 3]
+      ]
+    );
+  });
+});
+
+test("CodexUsageProvider withholds limit windows with usage that has no single official price", async () => {
+  await withTempRoot(async (root) => {
+    const turn = (timestamp, usedPercent, resetsAt, usage = codexServiceTierUsage) =>
+      codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage);
+    const longContextUsage = { input_tokens: 300_000, cached_input_tokens: 0, output_tokens: 100_000, total_tokens: 400_000 };
+    await writeSession(root, "2027/03/01/unpriced.jsonl", [
+      turnContext("gpt-6.2-sol"),
+      turn("2026-09-05T12:00:00.000Z", 10, "2026-09-05T15:00:00Z"),
+      turn("2026-09-05T12:01:00.000Z", 15, "2026-09-05T15:00:00Z"),
+      turnContext("gpt-5.5"),
+      turn("2026-09-05T18:00:00.000Z", 10, "2026-09-05T20:00:00Z"),
+      codexThreadSettings("ultrafast"),
+      turn("2026-09-05T18:01:00.000Z", 12, "2026-09-05T20:00:00Z"),
+      codexThreadSettings("priority"),
+      turn("2026-09-05T18:02:00.000Z", 16, "2026-09-05T20:00:00Z", longContextUsage),
+      turnContext("gpt-6-astra"),
+      codexThreadSettings("turbo"),
+      turn("2026-09-05T18:03:00.000Z", 20, "2026-09-05T20:00:00Z"),
+      turnContext("gpt-6.2-sol"),
+      codexThreadSettings("ultrafast"),
+      turn("2027-03-01T07:58:00.000Z", 10, "2027-03-01T11:00:00Z"),
+      turn("2027-03-01T07:59:00.000Z", 15, "2027-03-01T11:00:00Z"),
+      turn("2027-03-01T08:01:00.000Z", 20, "2027-03-01T11:00:00Z")
+    ]);
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    const reports = await buildAnonymousUsageReports([
+      { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
+    ]);
+    const warning = stats.warnings.find((entry) => entry.startsWith("No single official price multiplier for:"));
+
+    assert.equal(stats.summary.tokenEvents, 9);
+    assert.equal(stats.limitsFailed, true);
+    for (const usage of ["gpt-5.5 ultrafast", "gpt-5.5 priority", "gpt-6-astra turbo", "gpt-6.2-sol ultrafast"]) {
+      assert.ok(warning.includes(usage), usage);
+    }
+    assert.deepEqual(
+      reports.map((report) => [report.window_start_utc_iso, report.value_dollars, Object.keys(report.usage_raw)]),
+      [["2026-09-05T10:00:00Z", 1.4, ["gpt-6.2-sol"]]]
+    );
   });
 });
 
@@ -3008,8 +3092,7 @@ test("ClaudeUsageProvider reports standard and fast usage of each model apart", 
       claudeSessionOwner(),
       turn("opus-standard", "claude-opus-5-5", "standard"),
       turn("opus-fast", "claude-opus-5-5", "fast"),
-      turn("fable-fast", "claude-fable-5-2", "fast"),
-      turn("opus-turbo", "claude-opus-5-5", "turbo")
+      turn("fable-fast", "claude-fable-5-2", "fast")
     ]);
 
     const stats = await new ClaudeUsageProvider({
@@ -3029,6 +3112,41 @@ test("ClaudeUsageProvider reports standard and fast usage of each model apart", 
       },
       "claude-fable-5-2": { fast: { price_multiplier: 2, ...tokens } }
     });
+  });
+});
+
+test("ClaudeUsageProvider withholds a limit window with an unpriced speed and keeps its baseline", async () => {
+  await withTempRoot(async (root) => {
+    await writeClaudeAccount(root);
+    const resetsAt = "2026-12-08T23:00:00+00:00";
+    const event = (minute, model, speed) =>
+      claudeAssistantEvent({
+        timestamp: `2026-12-04T10:${minute}:00.000Z`,
+        requestId: `req-${minute}`,
+        messageId: `msg-${minute}`,
+        model,
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        speed
+      });
+    const lines = [claudeSessionOwner(), event("00", "claude-opus-5-5", "standard")];
+    await writeClaudeSession(root, "sample-project/speeds.jsonl", lines);
+    await sampleClaudeWeek(root, 40, resetsAt, "2026-12-04T10:01:00.000Z");
+
+    lines.push(event("05", "claude-sonnet-4-6", "fast"), event("06", "claude-opus-5-5", "turbo"));
+    await writeClaudeSession(root, "sample-project/speeds.jsonl", lines);
+    const stats = await sampleClaudeWeek(root, 45, resetsAt, "2026-12-04T10:10:00.000Z");
+    const warning = stats.warnings.find((entry) => entry.startsWith("No single official price multiplier for:"));
+
+    assert.equal(stats.summary.tokenEvents, 3);
+    assert.equal(stats.limitsFailed, true);
+    assert.ok(warning.includes("claude-sonnet-4-6 fast"));
+    assert.ok(warning.includes("claude-opus-5-5 turbo"));
+    assert.deepEqual(await buildAnonymousUsageReports([stats]), []);
+    assert.deepEqual(
+      (await readClaudeLimitSamplesFile(root)).map(({ sampledAt, percent }) => [sampledAt, percent]),
+      [["2026-12-04T10:01:00Z", 40]]
+    );
   });
 });
 

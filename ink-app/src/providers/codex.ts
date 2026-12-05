@@ -7,6 +7,7 @@ import {
   UsageProviderBase,
   addUsageTotals,
   createEmptyUsageTotals,
+  unpricedServiceTierWarning,
   type ModelUsageRow,
   type ProviderStatsOptions,
   type ProviderStats,
@@ -27,6 +28,7 @@ import {
 } from "./daily.js";
 import {
   fetchModelPricing,
+  longContextPricing,
   modelCostCredits,
   modelPricingSlug,
   type ModelPricing
@@ -46,19 +48,63 @@ gpt-5.2 1.75 / 0.175 / 0 / 14
 Columns: input / cache read / cache write / output.
 */
 
-const SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, number> = {
-  default: 1,
-  flex: 0.5,
-  priority: 2,
-  fast: 2
+const DEFAULT_SERVICE_TIER = "default";
+const ULTRAFAST_SERVICE_TIER = "ultrafast";
+const FAST_PRICE_MULTIPLIERS: Record<string, number> = {
+  "gpt-6-2-astra": 2,
+  "gpt-6-2-sol": 2,
+  "gpt-6-astra": 2,
+  "gpt-6-1-sol": 2,
+  "gpt-6-1-terra": 2,
+  "gpt-6-luna": 2,
+  "gpt-6-sol": 2,
+  "gpt-5-6-sol": 2,
+  "gpt-5-6-terra": 2,
+  "gpt-5-6-luna": 2,
+  "gpt-5-5": 2.5,
+  "gpt-5-4": 2,
+  "gpt-5-4-mini": 2,
+  "gpt-5-3-codex": 2,
+  "gpt-5-2": 2,
+  "gpt-5-1": 2,
+  "gpt-5": 2,
+  "gpt-5-mini": 1.8,
+  "gpt-4-1": 1.75,
+  "gpt-4-1-mini": 1.75,
+  "gpt-4o": 1.7,
+  "gpt-4o-mini": 5 / 3,
+  "o3": 1.75
 };
-const MODEL_SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
-  "gpt-5-5": { priority: 2.5, fast: 2.5 },
-  "gpt-6-astra": { ultrafast: 6 },
-  "gpt-6-1-sol": { ultrafast: 6 },
-  "gpt-6-2-astra": { ultrafast: 3 },
-  "gpt-6-2-sol": { ultrafast: 3 }
+const FLEX_MODELS = [
+  "gpt-6-astra",
+  "gpt-6-1-sol",
+  "gpt-6-1-terra",
+  "gpt-6-luna",
+  "gpt-6-sol",
+  "gpt-5-6-sol",
+  "gpt-5-6-terra",
+  "gpt-5-6-luna",
+  "gpt-5-5",
+  "gpt-5-4",
+  "gpt-5-4-mini",
+  "gpt-5-4-nano",
+  "gpt-5-2",
+  "gpt-5-1",
+  "gpt-5",
+  "gpt-5-mini",
+  "gpt-5-nano",
+  "o3"
+];
+const SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
+  priority: FAST_PRICE_MULTIPLIERS,
+  fast: FAST_PRICE_MULTIPLIERS,
+  flex: Object.fromEntries(FLEX_MODELS.map((model) => [model, 0.5])),
+  [ULTRAFAST_SERVICE_TIER]: { "gpt-6-astra": 6, "gpt-6-1-sol": 6, "gpt-6-2-astra": 6, "gpt-6-2-sol": 6 }
 };
+const SHORT_CONTEXT_ONLY_FAST_MODELS = ["gpt-5-5", "gpt-5-4"];
+const ULTRAFAST_PROMO_MODELS = ["gpt-6-2-astra", "gpt-6-2-sol"];
+const ULTRAFAST_PROMO_PRICE_MULTIPLIER = 3;
+const ULTRAFAST_PROMO_END_MS = Date.parse("2027-03-01T00:00:00-08:00");
 
 type RawUsage = {
   inputTokens: number;
@@ -154,7 +200,7 @@ export class CodexUsageProvider extends UsageProviderBase {
     }
 
     for (const event of events) {
-      const priceMultiplier = serviceTierPriceMultiplier(event.modelId, event.serviceTier);
+      const priceMultiplier = serviceTierPriceMultiplier(event, pricing);
       const deltaTotals = createUsageTotalsForModel(
         event.modelId,
         event.usage,
@@ -205,6 +251,10 @@ export class CodexUsageProvider extends UsageProviderBase {
     const summaryTotals = sumUsageTotals(modelUsage.map((row) => row.totals));
     const dayUsage = buildDailyUsageRows(byDay);
     const [primaryLimitWindows, secondaryLimitWindows] = buildWindowLists(windows);
+    const unpricedServiceTiers = unpricedServiceTierWarning([...primaryLimitWindows, ...secondaryLimitWindows]);
+    if (unpricedServiceTiers) {
+      warnings.push(unpricedServiceTiers);
+    }
 
     return {
       providerId: this.id,
@@ -224,6 +274,7 @@ export class CodexUsageProvider extends UsageProviderBase {
       primaryLimitWindows,
       secondaryLimitWindows,
       warnings,
+      limitsFailed: unpricedServiceTiers !== undefined,
       analytics: {
         agentName: normalizeAnalyticsAgentName(this.label),
         userIdHash
@@ -396,7 +447,7 @@ function creditsFor(
   modelId: string,
   usage: RawUsage,
   pricing: Map<string, ModelPricing>,
-  priceMultiplier: number
+  priceMultiplier: number | null
 ): number | undefined {
   const { inputTokens, cacheReadInputTokens, cacheWriteInputTokens } = resolveCodexInputBreakdown(usage);
   const credits = modelCostCredits(
@@ -409,14 +460,31 @@ function creditsFor(
       cacheWrite1hInputTokens: 0
     }
   );
-  return credits === undefined ? undefined : credits * priceMultiplier;
+  return credits === undefined || priceMultiplier === null ? undefined : credits * priceMultiplier;
 }
 
-function serviceTierPriceMultiplier(modelId: string, serviceTier: string): number {
-  return (
-    MODEL_SERVICE_TIER_PRICE_MULTIPLIERS[modelPricingSlug(pricingModelId(modelId))]?.[serviceTier] ??
-    SERVICE_TIER_PRICE_MULTIPLIERS[serviceTier]
-  );
+function serviceTierPriceMultiplier(event: CodexUsageEvent, pricing: Map<string, ModelPricing>): number | null {
+  if (event.serviceTier === DEFAULT_SERVICE_TIER) {
+    return 1;
+  }
+  const modelId = pricingModelId(event.modelId);
+  const model = modelPricingSlug(modelId);
+  const tierPriceMultipliers = SERVICE_TIER_PRICE_MULTIPLIERS[event.serviceTier];
+  if (
+    tierPriceMultipliers === FAST_PRICE_MULTIPLIERS &&
+    SHORT_CONTEXT_ONLY_FAST_MODELS.includes(model) &&
+    longContextPricing(pricing.get(modelId), event.usage.inputTokens)
+  ) {
+    return null;
+  }
+  if (
+    event.serviceTier === ULTRAFAST_SERVICE_TIER &&
+    ULTRAFAST_PROMO_MODELS.includes(model) &&
+    event.eventTimeMs < ULTRAFAST_PROMO_END_MS
+  ) {
+    return ULTRAFAST_PROMO_PRICE_MULTIPLIER;
+  }
+  return tierPriceMultipliers?.[model] ?? null;
 }
 
 function pricingModelId(modelId: string): string {
@@ -466,7 +534,7 @@ function createUsageTotalsForModel(
   usage: RawUsage,
   knownModels: Map<string, CodexModelMetadata>,
   pricing: Map<string, ModelPricing>,
-  priceMultiplier: number
+  priceMultiplier: number | null
 ): UsageTotals {
   const resolvedModelId = modelId || "unknown";
   const deltaTotals = rawUsageToTotals(usage);
@@ -551,7 +619,7 @@ async function parseSessionFile(
     // Current-format-only policy: without the applied tier the exact cost is
     // unknowable. Silently ignore the event instead of guessing Standard or
     // carrying compatibility warnings for legacy rollout formats.
-    if (!serviceTier || !serviceTierPriceMultiplier(modelId, serviceTier)) {
+    if (!serviceTier) {
       return;
     }
     if (!hasCountedRawUsage(usage) && webSearchCalls === 0) {

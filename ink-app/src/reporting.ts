@@ -36,6 +36,10 @@ export type UsageRawByModel = {
   };
 };
 
+type PricedLimitWindowRow = LimitWindowRow & {
+  modelUsage: Array<ServiceTierUsageRow & { priceMultiplier: number }>;
+};
+
 export type AnonymousUsageReport = {
   agent: string;
   model_type: string;
@@ -73,7 +77,7 @@ export async function reportAnonymousUsage(statsList: ProviderStats[]): Promise<
   return statsList.flatMap(selectReportedWindows);
 }
 
-export function selectReportedWindows(stats: ProviderStats): LimitWindowRow[] {
+export function selectReportedWindows(stats: ProviderStats): PricedLimitWindowRow[] {
   return stats.analytics?.userIdHash
     ? [...stats.primaryLimitWindows, ...stats.secondaryLimitWindows].filter(shouldReportUsageWindow)
     : [];
@@ -95,7 +99,7 @@ export async function buildAnonymousUsagePayload(statsList: ProviderStats[]): Pr
 
 function buildAnonymousUsageReport(
   stats: ProviderStats,
-  window: LimitWindowRow,
+  window: PricedLimitWindowRow,
   letmecodeVersion: string
 ): AnonymousUsageReport {
   return {
@@ -221,7 +225,7 @@ function truncateSchemaString(value: string, maxLength: number): string {
   return value.length > maxLength ? value.slice(0, maxLength) : value;
 }
 
-function buildUsageRaw(modelUsage: ServiceTierUsageRow[]): UsageRawByModel {
+function buildUsageRaw(modelUsage: PricedLimitWindowRow["modelUsage"]): UsageRawByModel {
   const usageRaw: UsageRawByModel = {};
 
   for (const row of modelUsage) {
@@ -245,9 +249,10 @@ function resolveReportedUsedPercents(window: LimitWindowRow): number {
   return clampPercent(resolveMeasuredUsedPercent(window) ?? 0);
 }
 
-function shouldReportUsageWindow(window: LimitWindowRow): boolean {
+function shouldReportUsageWindow(window: LimitWindowRow): window is PricedLimitWindowRow {
   return (
     window.totals.estimatedCreditsStatus !== "unavailable" &&
+    window.modelUsage.every((row) => row.priceMultiplier !== null) &&
     resolveReportedUsedPercents(window) > (window.pairedUsageStartUtcIso ? 0 : SKIP_REPORT_USED_PERCENTS)
   );
 }

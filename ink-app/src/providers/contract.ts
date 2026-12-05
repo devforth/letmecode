@@ -23,7 +23,7 @@ export type ModelUsageRow = {
 
 export type ServiceTierUsageRow = ModelUsageRow & {
   serviceTier: string;
-  priceMultiplier: number;
+  priceMultiplier: number | null;
 };
 
 export const STANDARD_SERVICE_TIER = "standard";
@@ -176,10 +176,25 @@ export function sumServiceTierUsage(rows: ServiceTierUsageRow[]): ServiceTierUsa
     const existing = byServiceTier.get(key);
     if (existing) {
       addUsageTotals(existing.totals, row.totals);
+      if (existing.priceMultiplier !== row.priceMultiplier) {
+        existing.priceMultiplier = null;
+      }
     } else {
       byServiceTier.set(key, { ...row, totals: cloneUsageTotals(row.totals) });
     }
   }
 
   return [...byServiceTier.values()].sort((left, right) => right.totals.estimatedCredits - left.totals.estimatedCredits);
+}
+
+export function unpricedServiceTierWarning(windows: LimitWindowRow[]): string | undefined {
+  const unpriced = new Set(
+    windows
+      .flatMap((window) => window.modelUsage)
+      .filter((row) => row.priceMultiplier === null)
+      .map((row) => `${row.modelId} ${row.serviceTier}`)
+  );
+  return unpriced.size > 0
+    ? `No single official price multiplier for: ${[...unpriced].join(", ")}. Limit windows with this usage are not reported.`
+    : undefined;
 }

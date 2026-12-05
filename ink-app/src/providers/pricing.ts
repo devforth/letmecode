@@ -143,6 +143,15 @@ export async function fetchModelPricing(
   );
 }
 
+export function longContextPricing(
+  pricing: ModelPricing | undefined,
+  totalInputTokens: number
+): ModelLongContextPricing | null {
+  return pricing?.longContext && totalInputTokens > pricing.longContext.inputTokensThreshold
+    ? pricing.longContext
+    : null;
+}
+
 export function modelCostCredits(
   pricing: ModelPricing | undefined,
   usage: {
@@ -161,10 +170,7 @@ export function modelCostCredits(
     usage.cacheReadInputTokens +
     usage.cacheWrite5mInputTokens +
     usage.cacheWrite1hInputTokens;
-  const rates =
-    pricing.longContext && totalInputTokens > pricing.longContext.inputTokensThreshold
-      ? pricing.longContext
-      : pricing;
+  const rates = longContextPricing(pricing, totalInputTokens) ?? pricing;
 
   if (usage.cacheWrite5mInputTokens > 0 && rates.inputCacheWrite5m === null) {
     return undefined;

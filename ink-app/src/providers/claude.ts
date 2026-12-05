@@ -9,8 +9,10 @@ import {
   UsageProviderBase,
   addUsageTotals,
   createEmptyUsageTotals,
+  STANDARD_SERVICE_TIER,
   sumServiceTierUsage,
   sumUsageTotals,
+  unpricedServiceTierWarning,
   type LimitWindowRow,
   type ModelUsageRow,
   type ProviderStatsOptions,
@@ -33,14 +35,20 @@ import {
 import {
   fetchModelPricing,
   modelCostCredits,
+  modelPricingSlug,
   type ModelPricing
 } from "./pricing.js";
 
 const execFileAsync = promisify(execFile);
 const EMPTY_MODEL_PRICING: ReadonlyMap<string, ModelPricing> = new Map();
-const CLAUDE_SPEED_PRICE_MULTIPLIERS: Record<string, number> = {
-  standard: 1,
-  fast: 2
+const CLAUDE_SPEED_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
+  fast: {
+    "claude-fable-5-2": 2,
+    "claude-mythos-5-2": 2,
+    "claude-opus-5-5": 2,
+    "claude-opus-5": 2,
+    "claude-opus-4-8": 2
+  }
 };
 const CLAUDE_PERCENT_PRECISION_SCALE = 10;
 const CLAUDE_LIMIT_WINDOW_MINUTES: Record<string, number> = {
@@ -329,6 +337,10 @@ export class ClaudeUsageProvider extends UsageProviderBase {
         })
       : undefined;
     const limitWindows = live?.windows.map((entry) => entry.window) ?? [];
+    const unpricedSpeeds = unpricedServiceTierWarning(limitWindows);
+    if (unpricedSpeeds) {
+      warnings.push(unpricedSpeeds);
+    }
     const primaryLimitWindows = limitWindows.filter((window) => window.scope === "primary");
     const secondaryLimitWindows = limitWindows.filter((window) => window.scope === "secondary");
 
@@ -367,7 +379,7 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       primaryLimitWindows,
       secondaryLimitWindows,
       warnings,
-      limitsFailed,
+      limitsFailed: limitsFailed || unpricedSpeeds !== undefined,
       saveLimitBaselines: live
         ? (reportedWindows) =>
             writeClaudeLimitSamples(
@@ -449,7 +461,7 @@ function creditsFor(
   // reports (e.g. "us", "US"), so compare case-insensitively.
   const inferenceMultiplier =
     usage.inferenceGeo.trim().toLowerCase() === "us" ? 1.1 : 1;
-  const speedMultiplier = CLAUDE_SPEED_PRICE_MULTIPLIERS[usage.speed];
+  const speedMultiplier = claudeSpeedPriceMultiplier(modelId, usage.speed);
   const tokenCostCredits = modelCostCredits(pricing.get(modelId), {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
@@ -457,7 +469,7 @@ function creditsFor(
     cacheWrite5mInputTokens: usage.cacheCreation5mInputTokens,
     cacheWrite1hInputTokens: usage.cacheCreation1hInputTokens
   });
-  if (tokenCostCredits === undefined) {
+  if (tokenCostCredits === undefined || speedMultiplier === null) {
     return undefined;
   }
 
@@ -465,6 +477,10 @@ function creditsFor(
     tokenCostCredits * speedMultiplier * inferenceMultiplier +
     usage.webSearchRequests
   );
+}
+
+function claudeSpeedPriceMultiplier(modelId: string, speed: string): number | null {
+  return speed === STANDARD_SERVICE_TIER ? 1 : CLAUDE_SPEED_PRICE_MULTIPLIERS[speed]?.[modelPricingSlug(modelId)] ?? null;
 }
 
 function usageToTotals(
@@ -739,7 +755,6 @@ function isCurrentClaudeUsageEvent(
     message.id.length > 0 &&
     typeof usage.service_tier === "string" &&
     typeof usage.speed === "string" &&
-    usage.speed in CLAUDE_SPEED_PRICE_MULTIPLIERS &&
     typeof usage.inference_geo === "string" &&
     asRecord(usage.cache_creation) !== null &&
     asRecord(usage.server_tool_use) !== null
@@ -1141,7 +1156,7 @@ function toServiceTierUsage(event: ParsedUsageEvent): ServiceTierUsageRow {
   return {
     modelId: event.modelId,
     serviceTier: event.usage.speed,
-    priceMultiplier: CLAUDE_SPEED_PRICE_MULTIPLIERS[event.usage.speed],
+    priceMultiplier: claudeSpeedPriceMultiplier(event.modelId, event.usage.speed),
     totals: event.totals
   };
 }
