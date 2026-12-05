@@ -5,6 +5,7 @@ import { parse as parseJsonc } from "jsonc-parser";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { zstdCompressSync } from "node:zlib";
 import "./model-pricing.mock.mjs";
 import {
   AntigravityUsageProvider,
@@ -12,7 +13,11 @@ import {
 } from "../dist/providers/antigravity.js";
 import { ClaudeUsageProvider } from "../dist/providers/claude.js";
 import { CodexUsageProvider } from "../dist/providers/codex.js";
-import { buildAnonymousUsagePayload, buildAnonymousUsageReports, selectReportedWindows } from "../dist/reporting.js";
+import {
+  buildAnonymousUsagePayload,
+  buildAnonymousUsageReports,
+  selectReportedWindows
+} from "../dist/reporting.js";
 import {
   CopilotUsageProvider,
   configureCopilotVsCodeLogging
@@ -39,22 +44,21 @@ async function withTempRoot(run) {
   }
 }
 
-async function writeSession(root, relativePath, lines, serviceTier = "default") {
-  const target = path.join(root, ".codex", "sessions", relativePath);
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  const currentFormatLines = serviceTier
-    ? [codexThreadSettings(serviceTier), ...lines]
-    : lines;
-  await fs.writeFile(target, currentFormatLines.join("\n"), "utf8");
+async function writeSession(root, relativePath, lines, serviceTier = "default", accountId = codexAccountId) {
+  await writeCodexRollout(path.join(root, ".codex", "sessions", relativePath), lines, serviceTier, accountId);
 }
 
 async function writeArchivedCodexSession(root, relativePath, lines, serviceTier = "default") {
-  const target = path.join(root, ".codex", "archived_sessions", relativePath);
+  await writeCodexRollout(path.join(root, ".codex", "archived_sessions", relativePath), lines, serviceTier, codexAccountId);
+}
+
+async function writeCodexRollout(target, lines, serviceTier, accountId) {
   await fs.mkdir(path.dirname(target), { recursive: true });
   const currentFormatLines = serviceTier
-    ? [codexThreadSettings(serviceTier), ...lines]
+    ? [codexSessionMeta(accountId), codexThreadSettings(serviceTier), ...lines]
     : lines;
-  await fs.writeFile(target, currentFormatLines.join("\n"), "utf8");
+  const text = currentFormatLines.join("\n");
+  await fs.writeFile(target, target.endsWith(".zst") ? zstdCompressSync(text) : text);
 }
 
 async function writeCodexModelsCache(root, models) {
@@ -216,6 +220,38 @@ function tokenCountEvent({
       }
     }
   });
+}
+
+const codexAccountId = "chatgpt-account-1";
+
+function codexSessionMeta(accountId) {
+  return JSON.stringify({
+    timestamp: "2026-09-05T12:00:00.000Z",
+    type: "session_meta",
+    payload: { account_scoped: true, creator_account_id: accountId }
+  });
+}
+
+function codexAuth(accountId, email) {
+  return {
+    auth_mode: "chatgpt",
+    tokens: {
+      id_token: fakeJwt({
+        email,
+        "https://api.openai.com/auth": {
+          chatgpt_account_id: accountId,
+          organizations: [
+            { id: "org-devforth", title: "devforth", is_default: true },
+            { id: "org-personal", title: "Personal", is_default: false }
+          ]
+        }
+      })
+    }
+  };
+}
+
+function codexUserIdHash(email) {
+  return createHash("md5").update(`Codex-${email}-org-devforth-devforth`).digest("hex");
 }
 
 function codexThreadSettings(serviceTier) {
@@ -2091,7 +2127,7 @@ test("parser handles canonical usage records, multiple models, unknown model war
 
     const stats = await new CodexUsageProvider({ root }).getStats();
     assert.equal(stats.summary.filesScanned, 1);
-    const expectedLineCount = [codexThreadSettings("default"), ...lines].join("\n").split("\n").length;
+    const expectedLineCount = [codexSessionMeta(codexAccountId), codexThreadSettings("default"), ...lines].join("\n").split("\n").length;
     assert.equal(stats.summary.linesRead, expectedLineCount);
     assert.equal(stats.summary.tokenEvents, 9);
     assert.equal(stats.summary.totals.eventCount, 9);
@@ -2548,7 +2584,7 @@ test("CodexUsageProvider ignores an unscoped compaction snapshot before current 
       JSON.stringify({
         timestamp: "2026-09-12T14:31:18.123Z",
         type: "session_meta",
-        payload: { id: "01a09607-a322-7d60-975c-bcf0040e8fca" }
+        payload: { id: "01a09607-a322-7d60-975c-bcf0040e8fca", account_scoped: true, creator_account_id: codexAccountId }
       }),
       JSON.stringify({
         timestamp: "2026-09-12T14:31:18.123Z",
@@ -2649,7 +2685,9 @@ test("CodexUsageProvider reads archived rollouts and skips inherited fork histor
         type: "session_meta",
         payload: {
           id: "01a04345-ec97-7000-8000-000000000001",
-          forked_from_id: "01a04340-0000-7000-8000-000000000001"
+          forked_from_id: "01a04340-0000-7000-8000-000000000001",
+          account_scoped: true,
+          creator_account_id: codexAccountId
         }
       }),
       codexThreadSettings("priority"),
@@ -2665,7 +2703,7 @@ test("CodexUsageProvider reads archived rollouts and skips inherited fork histor
         total: ownUsage,
         last: ownUsage
       })
-    ]);
+    ], null);
     await writeArchivedCodexSession(root, "rollout-archived.jsonl", [
       turnContext("gpt-6-astra"),
       tokenEvent({
@@ -2885,22 +2923,19 @@ test("missing sessions directory yields empty but friendly stats", async () => {
   });
 });
 
-test("CodexUsageProvider exposes anonymous analytics identity from auth.json", async () => {
+function codexLimitTurn(timestamp, inputTokens, usedPercent, resetsAt = 1_796_544_000) {
+  const usage = { input_tokens: inputTokens, cached_input_tokens: 0, output_tokens: 0, total_tokens: inputTokens };
+  return tokenEvent({
+    timestamp,
+    total: usage,
+    last: usage,
+    primary: { used_percent: usedPercent, window_minutes: 300, resets_at: resetsAt }
+  });
+}
+
+test("CodexUsageProvider tags limit windows with the identity of the rollout's ChatGPT account", async () => {
   await withTempRoot(async (root) => {
-    await writeCodexAuth(root, {
-      auth_mode: "chatgpt",
-      tokens: {
-        id_token: fakeJwt({
-          email: "ivan@devforth.io",
-          "https://api.openai.com/auth": {
-            organizations: [
-              { id: "org-devforth", title: "devforth", is_default: true },
-              { id: "org-personal", title: "Personal", is_default: false }
-            ]
-          }
-        })
-      }
-    });
+    await writeCodexAuth(root, codexAuth(codexAccountId, "ivan@devforth.io"));
     await writeSession(root, "2026/06/18/fixture.jsonl", [
       turnContext("gpt-5.4"),
       tokenEvent({
@@ -2916,10 +2951,106 @@ test("CodexUsageProvider exposes anonymous analytics identity from auth.json", a
     ]);
 
     const stats = await new CodexUsageProvider({ root }).getStats();
-    assert.deepEqual(stats.analytics, {
-      agentName: "Codex",
-      userIdHash: createHash("md5").update("Codex-ivan@devforth.io-org-devforth-devforth").digest("hex")
-    });
+    assert.deepEqual(stats.analytics, { agentName: "Codex", userIdHash: null });
+    assert.equal(stats.primaryLimitWindows[0].userIdHash, codexUserIdHash("ivan@devforth.io"));
+  });
+});
+
+test("CodexUsageProvider counts the Windows Codex home and never mixes accounts in limit windows", async () => {
+  await withTempRoot(async (root) => {
+    const windowsHome = path.join(root, "windows-home");
+    const windowsAccountId = "chatgpt-account-2";
+    const wslReset = 1_796_544_000;
+    const windowsReset = 1_796_544_321;
+    const signedOutReset = 1_796_545_000;
+    await writeCodexAuth(root, codexAuth(codexAccountId, "wsl@devforth.io"));
+    await writeCodexAuth(windowsHome, codexAuth(windowsAccountId, "windows@devforth.io"));
+    await writeSession(root, "2026/12/04/rollout-wsl.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:00:00.000Z", 1_000, 10, wslReset),
+      codexLimitTurn("2026-12-04T09:10:00.000Z", 2_000, 12, wslReset)
+    ]);
+    await writeSession(windowsHome, "2026/12/04/rollout-windows-wsl-account.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:20:00.000Z", 3_000, 12, wslReset),
+      codexLimitTurn("2026-12-04T09:30:00.000Z", 4_000, 14, wslReset)
+    ]);
+    await writeSession(windowsHome, "2026/12/04/rollout-windows.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:05:00.000Z", 10_000, 40, windowsReset),
+      codexLimitTurn("2026-12-04T09:15:00.000Z", 20_000, 45, windowsReset)
+    ], "default", windowsAccountId);
+    await writeSession(windowsHome, "2026/10/01/rollout-shared-before-account-scoping.jsonl", [
+      JSON.stringify({ timestamp: "2026-10-01T09:00:00.000Z", type: "session_meta", payload: { creator_account_id: codexAccountId } }),
+      codexThreadSettings("default"),
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:25:00.000Z", 40_000, 47, windowsReset)
+    ], null);
+    await writeSession(windowsHome, "2026/12/04/rollout-signed-out-account.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:06:00.000Z", 100_000, 70, signedOutReset),
+      codexLimitTurn("2026-12-04T09:16:00.000Z", 200_000, 80, signedOutReset)
+    ], "default", "chatgpt-account-3");
+
+    const stats = await new CodexUsageProvider({ root, readWindowsHome: async () => windowsHome }).getStats();
+
+    assert.equal(stats.summary.rootPath, [path.join(root, ".codex"), path.join(windowsHome, ".codex")].join(", "));
+    assert.equal(stats.summary.totals.inputTokens, 380_000);
+    const windowsByUser = new Map(stats.primaryLimitWindows.map((window) => [window.userIdHash, window]));
+    assert.equal(stats.primaryLimitWindows.length, 3);
+    assert.deepEqual(
+      [codexUserIdHash("wsl@devforth.io"), codexUserIdHash("windows@devforth.io"), null].map((userIdHash) => {
+        const window = windowsByUser.get(userIdHash);
+        return [window.minUsedPercent, window.maxUsedPercent, window.totals.inputTokens];
+      }),
+      [[10, 14, 9_000], [40, 47, 60_000], [70, 80, 200_000]]
+    );
+
+    const reports = await buildAnonymousUsageReports([stats]);
+    assert.deepEqual(
+      reports.map((report) => [report.userid_hash, report.used_percents]).sort(),
+      [[codexUserIdHash("wsl@devforth.io"), 4], [codexUserIdHash("windows@devforth.io"), 7]].sort()
+    );
+  });
+});
+
+test("CodexUsageProvider withholds a limit window that rollouts of two accounts share", async () => {
+  await withTempRoot(async (root) => {
+    await writeCodexAuth(root, codexAuth(codexAccountId, "ivan@devforth.io"));
+    await writeSession(root, "2026/12/04/rollout-one.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:00:00.000Z", 1_000, 10),
+      codexLimitTurn("2026-12-04T09:10:00.000Z", 2_000, 20)
+    ]);
+    await writeSession(root, "2026/12/04/rollout-two.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:20:00.000Z", 3_000, 30)
+    ], "default", "chatgpt-account-2");
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+
+    assert.equal(stats.primaryLimitWindows.length, 1);
+    assert.equal(stats.primaryLimitWindows[0].userIdHash, null);
+    assert.deepEqual(await buildAnonymousUsageReports([stats]), []);
+  });
+});
+
+test("CodexUsageProvider reads zstd-compressed rollouts and prefers their plain sibling", async () => {
+  await withTempRoot(async (root) => {
+    const usage = (inputTokens) => ({ input_tokens: inputTokens, cached_input_tokens: 0, output_tokens: 0, total_tokens: inputTokens });
+    const rollout = (inputTokens) => [
+      turnContext("gpt-6-astra"),
+      tokenEvent({ timestamp: "2026-11-20T09:00:00.000Z", total: usage(inputTokens), last: usage(inputTokens) })
+    ];
+    await writeSession(root, "2026/11/20/rollout-cold.jsonl.zst", rollout(1_000));
+    await writeSession(root, "2026/11/21/rollout-reopened.jsonl", rollout(300));
+    await writeSession(root, "2026/11/21/rollout-reopened.jsonl.zst", rollout(999_999));
+    await writeArchivedCodexSession(root, "rollout-archived.jsonl.zst", rollout(50));
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+
+    assert.equal(stats.summary.filesScanned, 3);
+    assert.equal(stats.summary.totals.inputTokens, 1_350);
   });
 });
 

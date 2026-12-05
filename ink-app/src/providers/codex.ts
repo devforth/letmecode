@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { pipeline } from "node:stream";
+import zlib from "node:zlib";
 import {
   UsageProviderBase,
   addUsageTotals,
@@ -21,6 +23,7 @@ import {
   createLimitWindowAggregates,
   numberOrZero
 } from "./limits.js";
+import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import {
   addDailyUsage,
   buildDailyUsageRows,
@@ -48,6 +51,8 @@ gpt-5.2 1.75 / 0.175 / 0 / 14
 Columns: input / cache read / cache write / output.
 */
 
+const ROLLOUT_SUFFIX = ".jsonl";
+const COMPRESSED_ROLLOUT_SUFFIX = ".zst";
 const DEFAULT_SERVICE_TIER = "default";
 const ULTRAFAST_SERVICE_TIER = "ultrafast";
 const FAST_PRICE_MULTIPLIERS: Record<string, number> = {
@@ -123,6 +128,7 @@ type ParseTotals = {
 };
 
 type CodexUsageEvent = {
+  accountId: string | undefined;
   modelId: string;
   usage: RawUsage;
   eventTimeMs: number;
@@ -133,6 +139,7 @@ type CodexUsageEvent = {
 
 type CodexUsageProviderOptions = {
   root?: string;
+  readWindowsHome?: ReadWindowsHome;
 };
 
 type CodexModelMetadata = {
@@ -141,26 +148,34 @@ type CodexModelMetadata = {
 
 export class CodexUsageProvider extends UsageProviderBase {
   private readonly root: string;
+  private readonly readWindowsHome: ReadWindowsHome;
 
   constructor(options: CodexUsageProviderOptions = {}) {
     super("codex", "Codex");
     this.root = path.resolve(options.root ?? os.homedir());
+    this.readWindowsHome = options.readWindowsHome ?? (async () => undefined);
   }
 
   async getStats(_options: ProviderStatsOptions = {}): Promise<ProviderStats> {
-    const codexRoot = path.join(this.root, ".codex");
-    const sessionRoots = [
+    const warnings: string[] = [];
+    const codexRoots = (await readLocalHomes(this.root, this.readWindowsHome, warnings, "Codex sessions")).map((home) =>
+      path.join(home, ".codex")
+    );
+    const sessionRoots = codexRoots.flatMap((codexRoot) => [
       path.join(codexRoot, "sessions"),
       path.join(codexRoot, "archived_sessions")
-    ];
+    ]);
     const knownModels = await readCodexModelMetadata(this.root);
-    const userIdHash = await readCodexUserIdHash(this.root, this.label);
+    const userIdHashes = new Map(
+      (await Promise.all(codexRoots.map((codexRoot) => readCodexAccount(codexRoot, this.label)))).filter(
+        (account): account is [string, string] => account !== null
+      )
+    );
     const byModel = new Map<string, UsageTotals>();
     const byDay = createDailyUsageAggregates();
     const windows = createLimitWindowAggregates();
     const planTypes = new Set<string>();
     const events: CodexUsageEvent[] = [];
-    const warnings: string[] = [];
     const parseTotals: ParseTotals = {
       filesScanned: 0,
       linesRead: 0,
@@ -173,7 +188,7 @@ export class CodexUsageProvider extends UsageProviderBase {
       for await (const file of walkSessionFiles(sessionRoot)) {
         // Archiving normally moves a rollout, but guard against a transient copy
         // existing in both locations while Codex updates its session index.
-        const sessionFileId = path.basename(file);
+        const sessionFileId = path.basename(file, COMPRESSED_ROLLOUT_SUFFIX);
         if (seenSessionFiles.has(sessionFileId)) {
           continue;
         }
@@ -225,7 +240,8 @@ export class CodexUsageProvider extends UsageProviderBase {
         event.rateLimits,
         safeEventTimeMs,
         { modelId: event.modelId, serviceTier: event.serviceTier, priceMultiplier, totals: deltaTotals },
-        planTypes
+        planTypes,
+        event.accountId
       );
     }
 
@@ -245,12 +261,12 @@ export class CodexUsageProvider extends UsageProviderBase {
     }
 
     if (parseTotals.filesScanned === 0) {
-      warnings.push(`No Codex session files found under ${codexRoot}.`);
+      warnings.push(`No Codex session files found under ${codexRoots.join(", ")}.`);
     }
 
     const summaryTotals = sumUsageTotals(modelUsage.map((row) => row.totals));
     const dayUsage = buildDailyUsageRows(byDay);
-    const [primaryLimitWindows, secondaryLimitWindows] = buildWindowLists(windows);
+    const [primaryLimitWindows, secondaryLimitWindows] = buildWindowLists(windows, userIdHashes);
     const unpricedServiceTiers = unpricedServiceTierWarning([...primaryLimitWindows, ...secondaryLimitWindows]);
     if (unpricedServiceTiers) {
       warnings.push(unpricedServiceTiers);
@@ -267,7 +283,7 @@ export class CodexUsageProvider extends UsageProviderBase {
         distinctModels: modelUsage.map((row) => row.modelId),
         distinctPlanTypes: [...planTypes].sort(),
         rootLabel: "~/.codex",
-        rootPath: codexRoot
+        rootPath: codexRoots.join(", ")
       },
       modelUsage,
       dayUsage,
@@ -277,7 +293,7 @@ export class CodexUsageProvider extends UsageProviderBase {
       limitsFailed: unpricedServiceTiers !== undefined,
       analytics: {
         agentName: normalizeAnalyticsAgentName(this.label),
-        userIdHash
+        userIdHash: null
       }
     };
   }
@@ -321,8 +337,8 @@ async function readCodexModelMetadata(root: string): Promise<Map<string, CodexMo
   return metadata;
 }
 
-async function readCodexUserIdHash(root: string, agentName: string): Promise<string | null> {
-  const authPath = path.join(root, ".codex", "auth.json");
+async function readCodexAccount(codexRoot: string, agentName: string): Promise<[string, string] | null> {
+  const authPath = path.join(codexRoot, "auth.json");
 
   let fileText: string;
   try {
@@ -346,15 +362,11 @@ async function readCodexUserIdHash(root: string, agentName: string): Promise<str
     return null;
   }
 
-  return buildUserIdHash([
-    normalizeAnalyticsAgentName(agentName),
-    identity.email,
-    identity.orgId,
-    identity.orgName
-  ]);
+  const identityKey = [normalizeAnalyticsAgentName(agentName), identity.email, identity.orgId, identity.orgName].join("-");
+  return [identity.accountId, createHash("md5").update(identityKey).digest("hex")];
 }
 
-function extractCodexIdentity(token: string): { email: string; orgId: string; orgName: string } | null {
+function extractCodexIdentity(token: string): { accountId: string; email: string; orgId: string; orgName: string } | null {
   const payload = decodeJwtPayload(token);
   if (!payload) {
     return null;
@@ -379,12 +391,13 @@ function extractCodexIdentity(token: string): { email: string; orgId: string; or
   const email = emailCandidates.find((candidate) => candidate) ?? "";
   const orgId = typeof defaultOrganizationRecord?.id === "string" ? defaultOrganizationRecord.id : "";
   const orgName = typeof defaultOrganizationRecord?.title === "string" ? defaultOrganizationRecord.title : "";
+  const accountId = typeof authRecord?.chatgpt_account_id === "string" ? authRecord.chatgpt_account_id : "";
 
-  if (!email || !orgId || !orgName) {
+  if (!accountId || !email || !orgId || !orgName) {
     return null;
   }
 
-  return { email, orgId, orgName };
+  return { accountId, email, orgId, orgName };
 }
 
 function decodeJwtPayload(token: string): Record<string, unknown> | null {
@@ -406,14 +419,6 @@ function normalizeBase64Url(value: string): string {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
   const paddingLength = (4 - (normalized.length % 4)) % 4;
   return normalized + "=".repeat(paddingLength);
-}
-
-function buildUserIdHash(parts: string[]): string | null {
-  if (parts.some((part) => !part)) {
-    return null;
-  }
-
-  return createHash("md5").update(parts.join("-")).digest("hex");
 }
 
 function normalizeAnalyticsAgentName(label: string): string {
@@ -565,8 +570,9 @@ function isAssumedZeroRatedCodexModel(modelId: string, knownModels: Map<string, 
   return modelId === "<synthetic>" && isHiddenCodexModel(modelId, knownModels);
 }
 
-function isSessionFile(filePath: string): boolean {
-  return filePath.endsWith(".jsonl");
+function isSessionFile(name: string, siblingNames: Set<string>): boolean {
+  const plainName = path.basename(name, COMPRESSED_ROLLOUT_SUFFIX);
+  return plainName.endsWith(ROLLOUT_SUFFIX) && (plainName === name || !siblingNames.has(plainName));
 }
 
 async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
@@ -577,22 +583,29 @@ async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
     return;
   }
 
+  const names = new Set(entries.map((entry) => entry.name));
   for (const entry of entries) {
     const fullPath = path.join(directory, entry.name);
     if (entry.isDirectory()) {
       yield* walkSessionFiles(fullPath);
-    } else if (entry.isFile() && isSessionFile(fullPath)) {
+    } else if (entry.isFile() && isSessionFile(entry.name, names)) {
       yield fullPath;
     }
   }
+}
+
+function readSessionLines(filePath: string): readline.Interface {
+  const file = fs.createReadStream(filePath);
+  const input = filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? pipeline(file, zlib.createZstdDecompress(), () => {}) : file;
+  return readline.createInterface({ input, crlfDelay: Infinity });
 }
 
 async function parseSessionFile(
   filePath: string,
   events: CodexUsageEvent[]
 ): Promise<{ linesRead: number; tokenEvents: number; malformedLines: number }> {
-  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-  const lineReader = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const lineReader = readSessionLines(filePath);
+  let accountId: string | undefined;
   let currentModel = "unknown";
   let currentServiceTier: string | undefined;
   let pendingUsageRecord:
@@ -629,6 +642,7 @@ async function parseSessionFile(
     const resolvedModelId = modelId || "unknown";
     tokenEvents += 1;
     events.push({
+      accountId,
       modelId: resolvedModelId,
       usage,
       eventTimeMs,
@@ -673,6 +687,7 @@ async function parseSessionFile(
     if (payloadObject.type === "session_meta" && !firstSessionMetadataSeen) {
       firstSessionMetadataSeen = true;
       const payload = asRecord(payloadObject.payload);
+      accountId = payload?.account_scoped === true && typeof payload.creator_account_id === "string" ? payload.creator_account_id : undefined;
       const sessionStartedAtMs = parseSortableCodexIdTimestamp(payload?.id);
       if (typeof payload?.forked_from_id === "string" && sessionStartedAtMs !== null) {
         forkStartedAtMs = sessionStartedAtMs;

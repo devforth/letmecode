@@ -22,6 +22,7 @@ import {
   type UsageTotals
 } from "./contract.js";
 import { asRecord, numberOrZero } from "./limits.js";
+import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import {
   readClaudeLimitSamples,
   writeClaudeLimitSamples,
@@ -91,7 +92,7 @@ type ParseTotals = {
 
 type ClaudeUsageProviderOptions = {
   root?: string;
-  readWindowsHome?: () => Promise<string | undefined>;
+  readWindowsHome?: ReadWindowsHome;
   readUsageCommandOutput?: (traceLogger?: ProviderTraceLogger) => Promise<string>;
   now?: () => Date;
 };
@@ -183,7 +184,7 @@ type ClaudeSessionsRootCandidate = {
 
 export class ClaudeUsageProvider extends UsageProviderBase {
   private readonly root: string;
-  private readonly readWindowsHome: () => Promise<string | undefined>;
+  private readonly readWindowsHome: ReadWindowsHome;
   private readonly readUsageCommandOutput: (traceLogger?: ProviderTraceLogger) => Promise<string>;
   private readonly now: () => Date;
 
@@ -202,12 +203,8 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       `Starting stats collection with root=${this.root} (aggregating all Claude entrypoints).`
     );
     const warnings: string[] = [];
-    const windowsHome = await this.readWindowsHome().catch((error: unknown) => {
-      warnings.push(`Windows Claude transcripts are not counted: ${formatErrorMessage(error)}.`);
-      return undefined;
-    });
     const sessionsRoots = await resolveClaudeSessionsRoots(
-      windowsHome ? [this.root, windowsHome] : [this.root],
+      await readLocalHomes(this.root, this.readWindowsHome, warnings, "Claude transcripts"),
       options.traceLogger
     );
     const agentName = normalizeAnalyticsAgentName(this.label);
@@ -546,16 +543,6 @@ async function resolveClaudeSessionsRoots(
 
 function describeRoots(roots: ClaudeSessionsRootCandidate[], key: keyof ClaudeSessionsRootCandidate): string {
   return roots.map((root) => root[key]).join(", ");
-}
-
-export async function readWslWindowsHome(): Promise<string | undefined> {
-  if (!process.env.WSL_DISTRO_NAME) {
-    return undefined;
-  }
-
-  const { stdout: windowsHome } = await execFileAsync("cmd.exe", ["/c", "echo %USERPROFILE%"], { encoding: "utf8", timeout: 10_000 });
-  const { stdout } = await execFileAsync("wslpath", ["-u", windowsHome.trim()], { encoding: "utf8", timeout: 10_000 });
-  return stdout.trim();
 }
 
 function buildClaudeSessionsRootCandidates(root: string): ClaudeSessionsRootCandidate[] {

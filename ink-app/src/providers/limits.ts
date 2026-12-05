@@ -19,6 +19,7 @@ type LimitWindowAggregate = {
   lastSeenMs: number;
   minUsedPercent: number;
   maxUsedPercent: number;
+  accountIds: Set<string>;
   events: Array<{
     eventTimeMs: number;
     usedPercent: number;
@@ -27,6 +28,10 @@ type LimitWindowAggregate = {
 };
 
 export type LimitWindowAggregates = Map<string, LimitWindowAggregate>;
+
+type AccountLimitWindowRow = LimitWindowRow & {
+  accountIds: Set<string>;
+};
 
 // Recent Codex monthly windows can report a reset timestamp that jitters by a
 // few minutes while the logical quota cycle remains unchanged. Short and weekly
@@ -139,7 +144,8 @@ export function applyRateLimits(
   rateLimits: Record<string, unknown> | null,
   eventTimeMs: number,
   usage: ServiceTierUsageRow,
-  planTypes: Set<string>
+  planTypes: Set<string>,
+  accountId: string | undefined
 ): void {
   if (!rateLimits) {
     return;
@@ -149,13 +155,16 @@ export function applyRateLimits(
     planTypes.add(rateLimits.plan_type);
   }
 
-  upsertWindow(windows, "primary", rateLimits, asRecord(rateLimits.primary), eventTimeMs, usage);
-  upsertWindow(windows, "secondary", rateLimits, asRecord(rateLimits.secondary), eventTimeMs, usage);
+  upsertWindow(windows, "primary", rateLimits, asRecord(rateLimits.primary), eventTimeMs, usage, accountId);
+  upsertWindow(windows, "secondary", rateLimits, asRecord(rateLimits.secondary), eventTimeMs, usage, accountId);
 }
 
-export function buildWindowLists(windows: LimitWindowAggregates): [LimitWindowRow[], LimitWindowRow[]] {
+export function buildWindowLists(
+  windows: LimitWindowAggregates,
+  userIdHashes: ReadonlyMap<string, string>
+): [LimitWindowRow[], LimitWindowRow[]] {
   const rows = collapseNearbyWindows(
-    [...windows.values()].map<LimitWindowRow>((window) => {
+    [...windows.values()].map<AccountLimitWindowRow>((window) => {
       const usage = computeWindowUsage(window.events);
       return {
         scope: window.scope,
@@ -171,13 +180,15 @@ export function buildWindowLists(windows: LimitWindowAggregates): [LimitWindowRo
         measuredUsedPercent: usage.measuredUsedPercent,
         totals: usage.totals,
         modelUsage: usage.modelUsage,
-        eventCount: 0
+        eventCount: 0,
+        accountIds: window.accountIds
       };
     })
   )
-    .map((row) => ({
+    .map(({ accountIds, ...row }) => ({
       ...row,
-      eventCount: row.totals.eventCount
+      eventCount: row.totals.eventCount,
+      userIdHash: accountIds.size === 1 ? userIdHashes.get([...accountIds][0]) ?? null : null
     }))
     .sort((left, right) => right.endTimeUtcIso.localeCompare(left.endTimeUtcIso));
 
@@ -247,8 +258,8 @@ function findMatchingWindowKey(
   return closestKey;
 }
 
-function collapseNearbyWindows(rows: LimitWindowRow[]): LimitWindowRow[] {
-  const collapsed = new Map<string, LimitWindowRow>();
+function collapseNearbyWindows(rows: AccountLimitWindowRow[]): AccountLimitWindowRow[] {
+  const collapsed = new Map<string, AccountLimitWindowRow>();
 
   for (const row of rows) {
     const key = [
@@ -285,6 +296,7 @@ function collapseNearbyWindows(rows: LimitWindowRow[]): LimitWindowRow[] {
     addUsageTotals(existing.totals, row.totals);
     existing.modelUsage = sumServiceTierUsage([...existing.modelUsage, ...row.modelUsage]);
     existing.eventCount = existing.totals.eventCount;
+    existing.accountIds = new Set([...existing.accountIds, ...row.accountIds]);
   }
 
   return [...collapsed.values()];
@@ -357,7 +369,8 @@ function upsertWindow(
   rateLimits: Record<string, unknown>,
   window: Record<string, unknown> | null,
   eventTimeMs: number,
-  usage: ServiceTierUsageRow
+  usage: ServiceTierUsageRow,
+  accountId: string | undefined
 ): void {
   if (!window) {
     return;
@@ -386,6 +399,7 @@ function upsertWindow(
       lastSeenMs: eventTimeMs,
       minUsedPercent: usedPercent,
       maxUsedPercent: usedPercent,
+      accountIds: new Set(accountId ? [accountId] : []),
       events: [{ eventTimeMs, usedPercent, usage }]
     });
     return;
@@ -397,5 +411,8 @@ function upsertWindow(
   existing.lastSeenMs = Math.max(existing.lastSeenMs, eventTimeMs);
   existing.minUsedPercent = Math.min(existing.minUsedPercent, usedPercent);
   existing.maxUsedPercent = Math.max(existing.maxUsedPercent, usedPercent);
+  if (accountId) {
+    existing.accountIds.add(accountId);
+  }
   existing.events.push({ eventTimeMs, usedPercent, usage });
 }

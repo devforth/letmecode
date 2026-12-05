@@ -78,9 +78,13 @@ export async function reportAnonymousUsage(statsList: ProviderStats[]): Promise<
 }
 
 export function selectReportedWindows(stats: ProviderStats): PricedLimitWindowRow[] {
-  return stats.analytics?.userIdHash
-    ? [...stats.primaryLimitWindows, ...stats.secondaryLimitWindows].filter(shouldReportUsageWindow)
-    : [];
+  return [...stats.primaryLimitWindows, ...stats.secondaryLimitWindows].filter(
+    (window): window is PricedLimitWindowRow => Boolean(windowUserIdHash(stats, window)) && shouldReportUsageWindow(window)
+  );
+}
+
+function windowUserIdHash(stats: ProviderStats, window: LimitWindowRow): string | null | undefined {
+  return window.userIdHash ?? stats.analytics?.userIdHash;
 }
 
 export async function buildAnonymousUsageReports(statsList: ProviderStats[]): Promise<AnonymousUsageReport[]> {
@@ -106,7 +110,7 @@ function buildAnonymousUsageReport(
     agent: stats.analytics?.agentName ?? stats.providerLabel.replace(/\s+/g, ""),
     model_type: resolveReportModelType(stats, window),
     limit_class: resolveReportLimitClass(stats, window),
-    userid_hash: stats.analytics?.userIdHash ?? "",
+    userid_hash: windowUserIdHash(stats, window) ?? "",
     plan_id: window.planType,
     window_duration_seconds: window.windowMinutes * 60,
     window_start_utc_iso: window.startTimeUtcIso,

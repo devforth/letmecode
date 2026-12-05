@@ -38,6 +38,8 @@ npx -y letmecode@latest -- --report
 
 Claude plan limits are read through Claude Code (`claude` on PATH, the VS Code extension or the Claude desktop app). Under WSL, the Windows user's Claude Code transcripts are counted too.
 
+Codex usage is read from the session rollouts of `~/.codex` and, under WSL, of the Windows user's `.codex` (Codex desktop app), compressed `.jsonl.zst` rollouts included. A limit window is reported for the ChatGPT account whose account-scoped rollouts used it, so the plan limits of different accounts are never mixed.
+
 ## Providers
 
 - Codex

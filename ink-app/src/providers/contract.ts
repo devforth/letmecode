@@ -61,6 +61,7 @@ export type LimitWindowRow = {
   totals: UsageTotals;
   modelUsage: ServiceTierUsageRow[];
   eventCount: number;
+  userIdHash?: string | null;
 };
 
 export type ProviderSummary = {
