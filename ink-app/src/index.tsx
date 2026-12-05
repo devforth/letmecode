@@ -114,6 +114,7 @@ function App(props: {
   const [selectedModelRowIndex, setSelectedModelRowIndex] = useState<number | undefined>();
   const [selectedCopilotActionIndex, setSelectedCopilotActionIndex] = useState(0);
   const [copilotActionMessage, setCopilotActionMessage] = useState<string | undefined>();
+  const [reportWarning, setReportWarning] = useState<string | undefined>();
 
   const sortedProviderStates = React.useMemo(() => sortProviderStatesByUsage(providerStates), [providerStates]);
   const selectedProviderIndex = Math.max(
@@ -133,6 +134,7 @@ function App(props: {
   const selectedLimitRow = isTableControlSelected && activeLimitRowIndex >= 0 ? limitRows[activeLimitRowIndex] : undefined;
   const selectedDayRow = isTableControlSelected && activeDayRowIndex >= 0 ? dayRows[activeDayRowIndex] : undefined;
   const selectedModelRow = isTableControlSelected && activeModelRowIndex >= 0 ? modelRows[activeModelRowIndex] : undefined;
+  const warnings = [...(selectedProvider.status === "ready" ? selectedProvider.stats.warnings : []), ...(reportWarning ? [reportWarning] : [])];
 
   useEffect(() => {
     let cancelled = false;
@@ -149,7 +151,10 @@ function App(props: {
       );
 
       if (!cancelled) {
-        void reportUsage(readyStats(states), props.usageReportingEnabled).catch(() => {});
+        void reportUsage(readyStats(states), props.usageReportingEnabled).then(
+          () => setReportWarning(undefined),
+          (error: unknown) => setReportWarning(`Usage report failed: ${error instanceof Error ? error.message : String(error)}`)
+        );
       }
     };
 
@@ -436,10 +441,10 @@ function App(props: {
           selectedActionIndex={selectedCopilotActionIndex}
         />
 
-        {selectedProvider.status === "ready" && selectedProvider.stats.warnings.length > 0 ? (
+        {warnings.length > 0 ? (
           <Box borderStyle="round" borderColor="yellow" paddingX={1} flexDirection="column" overflow="hidden">
             <Text color="yellow">Warnings</Text>
-            {selectedProvider.stats.warnings.map((warning) => (
+            {warnings.map((warning) => (
               <Text key={warning}>{warning}</Text>
             ))}
           </Box>

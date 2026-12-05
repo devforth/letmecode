@@ -306,14 +306,15 @@ async function postJson(url: string, body: AnonymousUsagePayload): Promise<void>
         }
       },
       (res) => {
-        res.resume();
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
             resolve();
             return;
           }
 
-          reject(new Error(`Unexpected response status: ${res.statusCode ?? "unknown"}`));
+          reject(new Error(`Unexpected response status: ${res.statusCode ?? "unknown"} ${Buffer.concat(chunks).toString("utf8")}`));
         });
       }
     );

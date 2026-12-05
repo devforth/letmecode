@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
 import { parse as parseJsonc } from "jsonc-parser";
 import os from "node:os";
 import path from "node:path";
+import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
 import "./model-pricing.mock.mjs";
@@ -16,6 +19,7 @@ import { CodexUsageProvider } from "../dist/providers/codex.js";
 import {
   buildAnonymousUsagePayload,
   buildAnonymousUsageReports,
+  reportAnonymousUsage,
   selectReportedWindows
 } from "../dist/reporting.js";
 import {
@@ -3051,6 +3055,38 @@ test("CodexUsageProvider reads zstd-compressed rollouts and prefers their plain 
 
     assert.equal(stats.summary.filesScanned, 3);
     assert.equal(stats.summary.totals.inputTokens, 1_350);
+  });
+});
+
+test("reportAnonymousUsage puts the response body of a rejected report into the error", async () => {
+  await withTempRoot(async (root) => {
+    await writeCodexAuth(root, codexAuth(codexAccountId, "ivan@devforth.io"));
+    await writeSession(root, "2026/12/04/rollout.jsonl", [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:00:00.000Z", 1_000, 10),
+      codexLimitTurn("2026-12-04T09:10:00.000Z", 2_000, 20)
+    ]);
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    const body = JSON.stringify({ message: "Invalid request body", details: [{ path: ["data", 0, "plan_id"], message: "Required" }] });
+    const originalRequest = https.request;
+    https.request = (_options, callback) =>
+      Object.assign(
+        new Writable({
+          write: (_chunk, _encoding, done) => done(),
+          final: (done) => {
+            callback(Object.assign(Readable.from([Buffer.from(body)]), { statusCode: 400 }));
+            done();
+          }
+        }),
+        { setTimeout: () => {} }
+      );
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(reportAnonymousUsage([stats]), { message: `Unexpected response status: 400 ${body}` });
+    } finally {
+      https.request = originalRequest;
+      syncBuiltinESMExports();
+    }
   });
 });
 
