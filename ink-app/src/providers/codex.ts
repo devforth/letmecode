@@ -53,7 +53,6 @@ Columns: input / cache read / cache write / output.
 const ROLLOUT_SUFFIX = ".jsonl";
 const COMPRESSED_ROLLOUT_SUFFIX = ".zst";
 const DEFAULT_SERVICE_TIER = "default";
-const ULTRAFAST_SERVICE_TIER = "ultrafast";
 const FAST_PRICE_MULTIPLIERS: Record<string, number> = {
   "gpt-6-2-astra": 2,
   "gpt-6-2-sol": 2,
@@ -103,12 +102,9 @@ const SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
   priority: FAST_PRICE_MULTIPLIERS,
   fast: FAST_PRICE_MULTIPLIERS,
   flex: Object.fromEntries(FLEX_MODELS.map((model) => [model, 0.5])),
-  [ULTRAFAST_SERVICE_TIER]: { "gpt-6-astra": 6, "gpt-6-1-sol": 6, "gpt-6-2-astra": 6, "gpt-6-2-sol": 6 }
+  ultrafast: { "gpt-6-astra": 8, "gpt-6-1-sol": 8, "gpt-6-2-astra": 6, "gpt-6-2-sol": 6 }
 };
 const SHORT_CONTEXT_ONLY_FAST_MODELS = ["gpt-5-5", "gpt-5-4"];
-const ULTRAFAST_PROMO_MODELS = ["gpt-6-2-astra", "gpt-6-2-sol"];
-const ULTRAFAST_PROMO_PRICE_MULTIPLIER = 3;
-const ULTRAFAST_PROMO_END_MS = Date.parse("2027-03-01T00:00:00-08:00");
 const BUSINESS_FAST_PROMO_PLAN_TYPE = "team";
 const BUSINESS_FAST_PROMO_END_MS = Date.parse("2027-01-01T00:00:00Z");
 
@@ -488,13 +484,6 @@ function serviceTierPriceMultiplier(event: CodexUsageEvent, pricing: Map<string,
     longContextPricing(pricing.get(modelId), event.usage.inputTokens)
   ) {
     return null;
-  }
-  if (
-    event.serviceTier === ULTRAFAST_SERVICE_TIER &&
-    ULTRAFAST_PROMO_MODELS.includes(model) &&
-    event.eventTimeMs < ULTRAFAST_PROMO_END_MS
-  ) {
-    return ULTRAFAST_PROMO_PRICE_MULTIPLIER;
   }
   return tierPriceMultipliers?.[model] ?? null;
 }

@@ -2416,14 +2416,14 @@ test("CodexUsageProvider reports usage per logged service tier with the official
     const tokens = { output: 100_000, input_non_cache: 200_000, input_cache_w5m: 0, input_cache_w1h: 0, input_cache_read: 0 };
 
     assert.equal(report.used_percents, 20);
-    assert.equal(report.value_dollars, 60.85);
+    assert.equal(report.value_dollars, 79.05);
     assert.deepEqual(report.usage_raw, {
       "gpt-6.2-sol": {
         default: { price_multiplier: 1, ...tokens },
         priority: { price_multiplier: 2, ...tokens },
-        ultrafast: { price_multiplier: 3, ...tokens }
+        ultrafast: { price_multiplier: 6, ...tokens }
       },
-      "gpt-6-astra": { ultrafast: { price_multiplier: 6, ...tokens } },
+      "gpt-6-astra": { ultrafast: { price_multiplier: 8, ...tokens } },
       "gpt-5.5": { priority: { price_multiplier: 2.5, ...tokens } },
       "gpt-5-mini": { priority: { price_multiplier: 1.8, ...tokens } }
     });
@@ -2442,11 +2442,11 @@ function codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage, planType)
 
 const codexServiceTierUsage = { input_tokens: 200_000, cached_input_tokens: 0, output_tokens: 100_000, total_tokens: 300_000 };
 
-test("CodexUsageProvider prices gpt-6.2 Ultrafast at the promotion rate until March 1, 2027 Pacific time", async () => {
+test("CodexUsageProvider prices gpt-6.2 Ultrafast included usage at 6x before and after March 1, 2027", async () => {
   await withTempRoot(async (root) => {
     const turn = (timestamp, usedPercent, resetsAt) =>
       codexServiceTierTurn(timestamp, usedPercent, resetsAt, codexServiceTierUsage);
-    await writeSession(root, "2027/03/01/ultrafast-promotion.jsonl", [
+    await writeSession(root, "2027/03/01/ultrafast.jsonl", [
       turnContext("gpt-6.2-sol"),
       codexThreadSettings("ultrafast"),
       turn("2027-03-01T07:58:00.000Z", 10, "2027-03-01T10:00:00Z"),
@@ -2464,7 +2464,7 @@ test("CodexUsageProvider prices gpt-6.2 Ultrafast at the promotion rate until Ma
       reports.map((report) => [report.window_start_utc_iso, report.value_dollars, report.usage_raw["gpt-6.2-sol"].ultrafast.price_multiplier]),
       [
         ["2027-03-01T10:00:00Z", 8.4, 6],
-        ["2027-03-01T05:00:00Z", 4.2, 3]
+        ["2027-03-01T05:00:00Z", 8.4, 6]
       ]
     );
   });
@@ -2526,12 +2526,7 @@ test("CodexUsageProvider withholds limit windows with usage that has no single o
       turn("2026-09-05T18:02:00.000Z", 16, "2026-09-05T20:00:00Z", longContextUsage),
       turnContext("gpt-6-astra"),
       codexThreadSettings("turbo"),
-      turn("2026-09-05T18:03:00.000Z", 20, "2026-09-05T20:00:00Z"),
-      turnContext("gpt-6.2-sol"),
-      codexThreadSettings("ultrafast"),
-      turn("2027-03-01T07:58:00.000Z", 10, "2027-03-01T11:00:00Z"),
-      turn("2027-03-01T07:59:00.000Z", 15, "2027-03-01T11:00:00Z"),
-      turn("2027-03-01T08:01:00.000Z", 20, "2027-03-01T11:00:00Z")
+      turn("2026-09-05T18:03:00.000Z", 20, "2026-09-05T20:00:00Z")
     ]);
 
     const stats = await new CodexUsageProvider({ root }).getStats();
@@ -2540,9 +2535,9 @@ test("CodexUsageProvider withholds limit windows with usage that has no single o
     ]);
     const warning = stats.warnings.find((entry) => entry.startsWith("No single official price multiplier for:"));
 
-    assert.equal(stats.summary.tokenEvents, 9);
+    assert.equal(stats.summary.tokenEvents, 6);
     assert.equal(stats.limitsFailed, true);
-    for (const usage of ["gpt-5.5 ultrafast", "gpt-5.5 priority", "gpt-6-astra turbo", "gpt-6.2-sol ultrafast"]) {
+    for (const usage of ["gpt-5.5 ultrafast", "gpt-5.5 priority", "gpt-6-astra turbo"]) {
       assert.ok(warning.includes(usage), usage);
     }
     assert.deepEqual(
