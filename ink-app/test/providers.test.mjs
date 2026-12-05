@@ -2350,7 +2350,8 @@ test("CodexUsageProvider applies recorded processing tiers and web-search call c
       tokenEvent({
         timestamp: "2026-09-05T12:00:01.000Z",
         total: usage,
-        last: usage
+        last: usage,
+        planType: "plus"
       }),
       turnContext("gpt-5.6-terra"),
       codexThreadSettings("default"),
@@ -2385,6 +2386,7 @@ test("CodexUsageProvider reports usage per logged service tier with the official
         timestamp: `2026-09-05T12:00:0${second}.000Z`,
         total: usage,
         last: usage,
+        planType: "plus",
         primary: { used_percent: usedPercent, window_minutes: 300, resets_at: 1_788_633_001 }
       });
 
@@ -2428,11 +2430,12 @@ test("CodexUsageProvider reports usage per logged service tier with the official
   });
 });
 
-function codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage) {
+function codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage, planType) {
   return tokenEvent({
     timestamp,
     total: usage,
     last: usage,
+    planType,
     primary: { used_percent: usedPercent, window_minutes: 300, resets_at: Date.parse(resetsAt) / 1000 }
   });
 }
@@ -2467,10 +2470,49 @@ test("CodexUsageProvider prices gpt-6.2 Ultrafast at the promotion rate until Ma
   });
 });
 
+test("CodexUsageProvider prices Fast at the Standard rate on Business until 2027 and per model otherwise", async () => {
+  await withTempRoot(async (root) => {
+    const turn = (timestamp, usedPercent, resetsAt, planType) =>
+      codexServiceTierTurn(timestamp, usedPercent, resetsAt, codexServiceTierUsage, planType);
+    await writeSession(root, "2026/12/31/fast.jsonl", [
+      turnContext("gpt-6.2-astra"),
+      turn("2026-12-31T23:50:00.000Z", 10, "2027-01-01T00:00:00Z", "plus"),
+      turn("2026-12-31T23:51:00.000Z", 12, "2027-01-01T00:00:00Z", "plus"),
+      turnContext("gpt-6.1-sol"),
+      turn("2026-12-31T23:52:00.000Z", 14, "2027-01-01T00:00:00Z", "plus"),
+      turnContext("gpt-5.6-sol"),
+      turn("2026-12-31T23:53:00.000Z", 16, "2027-01-01T00:00:00Z", "plus"),
+      turnContext("gpt-6.2-astra"),
+      turn("2026-12-31T23:58:00.000Z", 10, "2027-01-01T00:00:00Z", "team"),
+      turn("2026-12-31T23:59:59.000Z", 15, "2027-01-01T00:00:00Z", "team"),
+      turn("2027-01-01T00:00:00.000Z", 1, "2027-01-01T05:00:00Z", "team"),
+      turn("2027-01-01T00:01:00.000Z", 6, "2027-01-01T05:00:00Z", "team")
+    ], "priority");
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    const reports = await buildAnonymousUsageReports([
+      { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
+    ]);
+
+    assert.deepEqual(
+      reports.map((report) => [
+        report.plan_id,
+        report.window_end_utc_iso,
+        Object.fromEntries(Object.entries(report.usage_raw).map(([model, tiers]) => [model, tiers.priority.price_multiplier]))
+      ]),
+      [
+        ["team", "2027-01-01T05:00:00Z", { "gpt-6.2-astra": 2 }],
+        ["plus", "2027-01-01T00:00:00Z", { "gpt-6.2-astra": 2, "gpt-6.1-sol": 2.5, "gpt-5.6-sol": 2 }],
+        ["team", "2027-01-01T00:00:00Z", { "gpt-6.2-astra": 1 }]
+      ]
+    );
+  });
+});
+
 test("CodexUsageProvider withholds limit windows with usage that has no single official price", async () => {
   await withTempRoot(async (root) => {
     const turn = (timestamp, usedPercent, resetsAt, usage = codexServiceTierUsage) =>
-      codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage);
+      codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage, "plus");
     const longContextUsage = { input_tokens: 300_000, cached_input_tokens: 0, output_tokens: 100_000, total_tokens: 400_000 };
     await writeSession(root, "2027/03/01/unpriced.jsonl", [
       turnContext("gpt-6.2-sol"),
@@ -2725,7 +2767,7 @@ test("CodexUsageProvider reads archived rollouts and skips inherited fork histor
     assert.equal(stats.summary.totals.cacheReadInputTokens, 5_000);
     assert.equal(stats.summary.totals.outputTokens, 5_000);
     assert.deepEqual(stats.summary.distinctModels, ["gpt-6-astra"]);
-    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 96) < 1e-9);
+    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 70.5) < 1e-9);
     assert.equal(stats.summary.rootPath, path.join(root, ".codex"));
   });
 });

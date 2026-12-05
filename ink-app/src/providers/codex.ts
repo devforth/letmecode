@@ -57,11 +57,11 @@ const ULTRAFAST_SERVICE_TIER = "ultrafast";
 const FAST_PRICE_MULTIPLIERS: Record<string, number> = {
   "gpt-6-2-astra": 2,
   "gpt-6-2-sol": 2,
-  "gpt-6-astra": 2,
-  "gpt-6-1-sol": 2,
-  "gpt-6-1-terra": 2,
-  "gpt-6-luna": 2,
-  "gpt-6-sol": 2,
+  "gpt-6-astra": 2.5,
+  "gpt-6-1-sol": 2.5,
+  "gpt-6-1-terra": 2.5,
+  "gpt-6-luna": 2.5,
+  "gpt-6-sol": 2.5,
   "gpt-5-6-sol": 2,
   "gpt-5-6-terra": 2,
   "gpt-5-6-luna": 2,
@@ -109,6 +109,8 @@ const SHORT_CONTEXT_ONLY_FAST_MODELS = ["gpt-5-5", "gpt-5-4"];
 const ULTRAFAST_PROMO_MODELS = ["gpt-6-2-astra", "gpt-6-2-sol"];
 const ULTRAFAST_PROMO_PRICE_MULTIPLIER = 3;
 const ULTRAFAST_PROMO_END_MS = Date.parse("2027-03-01T00:00:00-08:00");
+const BUSINESS_FAST_PROMO_PLAN_TYPE = "team";
+const BUSINESS_FAST_PROMO_END_MS = Date.parse("2027-01-01T00:00:00Z");
 
 type RawUsage = {
   inputTokens: number;
@@ -473,6 +475,13 @@ function serviceTierPriceMultiplier(event: CodexUsageEvent, pricing: Map<string,
   const modelId = pricingModelId(event.modelId);
   const model = modelPricingSlug(modelId);
   const tierPriceMultipliers = SERVICE_TIER_PRICE_MULTIPLIERS[event.serviceTier];
+  if (
+    tierPriceMultipliers === FAST_PRICE_MULTIPLIERS &&
+    event.rateLimits?.plan_type === BUSINESS_FAST_PROMO_PLAN_TYPE &&
+    event.eventTimeMs < BUSINESS_FAST_PROMO_END_MS
+  ) {
+    return 1;
+  }
   if (
     tierPriceMultipliers === FAST_PRICE_MULTIPLIERS &&
     SHORT_CONTEXT_ONLY_FAST_MODELS.includes(model) &&
