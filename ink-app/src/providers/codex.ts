@@ -598,10 +598,14 @@ function readSessionLines(filePath: string): AsyncGenerator<string> {
 
 async function* readZstdFrames(filePath: string): AsyncGenerator<Buffer> {
   const compressed = await fs.promises.readFile(filePath);
-  for (let offset = 0; offset < compressed.length; ) {
-    const decompressor = zlib.createZstdDecompress();
-    yield* decompressor.end(compressed.subarray(offset));
-    offset += decompressor.bytesWritten;
+  try {
+    for (let offset = 0; offset < compressed.length; ) {
+      const decompressor = zlib.createZstdDecompress();
+      yield* decompressor.end(compressed.subarray(offset));
+      offset += decompressor.bytesWritten;
+    }
+  } catch {
+    return;
   }
 }
 

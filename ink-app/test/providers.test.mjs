@@ -3039,6 +3039,26 @@ test("CodexUsageProvider keeps the longer copy of a session file that both homes
   });
 });
 
+test("CodexUsageProvider counts a session whose other copy is a truncated zstd rollout", async () => {
+  await withTempRoot(async (root) => {
+    const windowsHome = path.join(root, "windows-home");
+    const turns = [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:00:00.000Z", 1_000, 10),
+      codexLimitTurn("2026-12-04T09:10:00.000Z", 2_000, 12)
+    ];
+    await writeSession(root, "2026/12/04/rollout-copied.jsonl", turns);
+    await writeSession(windowsHome, "2026/12/04/rollout-copied.jsonl.zst", turns);
+    const truncated = path.join(windowsHome, ".codex", "sessions", "2026/12/04/rollout-copied.jsonl.zst");
+    await fs.truncate(truncated, (await fs.stat(truncated)).size - 1);
+
+    const stats = await new CodexUsageProvider({ root, readWindowsHome: async () => windowsHome }).getStats();
+
+    assert.equal(stats.summary.filesScanned, 1);
+    assert.equal(stats.summary.totals.inputTokens, 3_000);
+  });
+});
+
 test("CodexUsageProvider withholds a limit window that rollouts of two accounts share", async () => {
   await withTempRoot(async (root) => {
     await writeCodexAuth(root, codexAuth(codexAccountId, "ivan@devforth.io"));
