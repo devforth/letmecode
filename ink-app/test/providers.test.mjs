@@ -3058,6 +3058,25 @@ test("CodexUsageProvider reads zstd-compressed rollouts and prefers their plain 
   });
 });
 
+test("CodexUsageProvider reads every frame of a multi-frame zstd rollout", async () => {
+  await withTempRoot(async (root) => {
+    const usageRecord = (inputTokens) => JSON.stringify({
+      timestamp: "2026-11-20T09:00:00.000Z",
+      type: "token_usage_record",
+      payload: { usage: { input_tokens: inputTokens, cached_input_tokens: 0, output_tokens: 0, total_tokens: inputTokens } }
+    });
+    const lines = [codexSessionMeta(codexAccountId), codexThreadSettings("default"), turnContext("gpt-6-astra"), usageRecord(1_000), usageRecord(2_000)];
+    const target = path.join(root, ".codex", "sessions", "2026", "11", "20", "rollout-frames.jsonl.zst");
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, Buffer.concat(lines.map((line) => zstdCompressSync(`${line}\n`))));
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+
+    assert.equal(stats.summary.linesRead, 5);
+    assert.equal(stats.summary.totals.inputTokens, 3_000);
+  });
+});
+
 test("CodexUsageProvider splits JSONL only on newlines, keeping U+2028 and U+2029 inside a line", async () => {
   await withTempRoot(async (root) => {
     const usage = { input_tokens: 1_000, cached_input_tokens: 0, output_tokens: 10, total_tokens: 1_010 };

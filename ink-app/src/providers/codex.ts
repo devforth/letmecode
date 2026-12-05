@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pipeline } from "node:stream";
 import zlib from "node:zlib";
 import {
   UsageProviderBase,
@@ -595,8 +594,16 @@ async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
 }
 
 function readSessionLines(filePath: string): AsyncGenerator<string> {
-  const file = fs.createReadStream(filePath);
-  return readJsonlLines(filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? pipeline(file, zlib.createZstdDecompress(), () => {}) : file);
+  return readJsonlLines(filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? readZstdFrames(filePath) : fs.createReadStream(filePath));
+}
+
+async function* readZstdFrames(filePath: string): AsyncGenerator<Buffer> {
+  const compressed = await fs.promises.readFile(filePath);
+  for (let offset = 0; offset < compressed.length; ) {
+    const decompressor = zlib.createZstdDecompress();
+    yield* decompressor.end(compressed.subarray(offset));
+    offset += decompressor.bytesWritten;
+  }
 }
 
 async function parseSessionFile(
