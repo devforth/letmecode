@@ -3019,6 +3019,26 @@ test("CodexUsageProvider counts the Windows Codex home and never mixes accounts 
   });
 });
 
+test("CodexUsageProvider keeps the longer copy of a session file that both homes hold", async () => {
+  await withTempRoot(async (root) => {
+    const windowsHome = path.join(root, "windows-home");
+    const turns = [
+      turnContext("gpt-6-astra"),
+      codexLimitTurn("2026-12-04T09:00:00.000Z", 1_000, 10),
+      codexLimitTurn("2026-12-04T09:10:00.000Z", 2_000, 12)
+    ];
+    await writeSession(root, "2026/12/04/rollout-resumed-on-windows.jsonl", turns.slice(0, 2));
+    await writeSession(windowsHome, "2026/12/04/rollout-resumed-on-windows.jsonl.zst", turns);
+    await writeSession(root, "2026/12/04/rollout-resumed-on-wsl.jsonl", turns);
+    await writeSession(windowsHome, "2026/12/04/rollout-resumed-on-wsl.jsonl", turns.slice(0, 2));
+
+    const stats = await new CodexUsageProvider({ root, readWindowsHome: async () => windowsHome }).getStats();
+
+    assert.equal(stats.summary.filesScanned, 2);
+    assert.equal(stats.summary.totals.inputTokens, 6_000);
+  });
+});
+
 test("CodexUsageProvider withholds a limit window that rollouts of two accounts share", async () => {
   await withTempRoot(async (root) => {
     await writeCodexAuth(root, codexAuth(codexAccountId, "ivan@devforth.io"));

@@ -182,23 +182,22 @@ export class CodexUsageProvider extends UsageProviderBase {
       malformedLines: 0
     };
 
-    const seenSessionFiles = new Set<string>();
+    const sessionFileCopies = new Map<string, string[]>();
     for (const sessionRoot of sessionRoots) {
       for await (const file of walkSessionFiles(sessionRoot)) {
-        // Archiving normally moves a rollout, but guard against a transient copy
-        // existing in both locations while Codex updates its session index.
         const sessionFileId = path.basename(file, COMPRESSED_ROLLOUT_SUFFIX);
-        if (seenSessionFiles.has(sessionFileId)) {
-          continue;
-        }
-        seenSessionFiles.add(sessionFileId);
-
-        parseTotals.filesScanned += 1;
-        const fileStats = await parseSessionFile(file, events);
-        parseTotals.linesRead += fileStats.linesRead;
-        parseTotals.tokenEvents += fileStats.tokenEvents;
-        parseTotals.malformedLines += fileStats.malformedLines;
+        sessionFileCopies.set(sessionFileId, [...(sessionFileCopies.get(sessionFileId) ?? []), file]);
       }
+    }
+
+    for (const copies of sessionFileCopies.values()) {
+      const parsedCopies = await Promise.all(copies.map(parseSessionFile));
+      const session = parsedCopies.reduce((longest, copy) => (copy.linesRead > longest.linesRead ? copy : longest));
+      parseTotals.filesScanned += 1;
+      parseTotals.linesRead += session.linesRead;
+      parseTotals.tokenEvents += session.tokenEvents;
+      parseTotals.malformedLines += session.malformedLines;
+      events.push(...session.events);
     }
 
     let pricing = new Map<string, ModelPricing>();
@@ -607,10 +606,10 @@ async function* readZstdFrames(filePath: string): AsyncGenerator<Buffer> {
 }
 
 async function parseSessionFile(
-  filePath: string,
-  events: CodexUsageEvent[]
-): Promise<{ linesRead: number; tokenEvents: number; malformedLines: number }> {
+  filePath: string
+): Promise<{ events: CodexUsageEvent[]; linesRead: number; tokenEvents: number; malformedLines: number }> {
   const lineReader = readSessionLines(filePath);
+  const events: CodexUsageEvent[] = [];
   let accountId: string | undefined;
   let currentModel = "unknown";
   let currentServiceTier: string | undefined;
@@ -792,7 +791,7 @@ async function parseSessionFile(
     recordUsage(currentModel, createEmptyRawUsage(), lastSeenTimestampMs);
   }
 
-  return { linesRead, tokenEvents, malformedLines };
+  return { events, linesRead, tokenEvents, malformedLines };
 }
 
 function hasCountedRawUsage(usage: RawUsage): boolean {
