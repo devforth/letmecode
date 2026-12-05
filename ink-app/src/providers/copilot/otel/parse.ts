@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import readline from "node:readline";
 
+import { readJsonlLines } from "../../jsonl-lines.js";
 import { asRecord } from "../../limits.js";
 import type { UsageValueStatus } from "../../contract.js";
 import type { CopilotOtelFile } from "./discover.js";
@@ -108,24 +108,17 @@ async function readJsonlFile(
   file: CopilotOtelFile,
   onLine: (payload: unknown, lineNumber: number) => void
 ): Promise<void> {
-  const stream = fs.createReadStream(file.path, { encoding: "utf8" });
-  const lineReader = readline.createInterface({ input: stream, crlfDelay: Infinity });
   let lineNumber = 0;
-  try {
-    for await (const line of lineReader) {
-      lineNumber += 1;
-      if (!line.trim()) {
-        continue;
-      }
-      try {
-        onLine(JSON.parse(line), lineNumber);
-      } catch {
-        onLine(MALFORMED, lineNumber);
-      }
+  for await (const line of readJsonlLines(fs.createReadStream(file.path))) {
+    lineNumber += 1;
+    if (!line.trim()) {
+      continue;
     }
-  } finally {
-    lineReader.close();
-    stream.destroy();
+    try {
+      onLine(JSON.parse(line), lineNumber);
+    } catch {
+      onLine(MALFORMED, lineNumber);
+    }
   }
 }
 

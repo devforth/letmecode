@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { pipeline } from "node:stream";
 import zlib from "node:zlib";
 import {
@@ -23,6 +22,7 @@ import {
   createLimitWindowAggregates,
   numberOrZero
 } from "./limits.js";
+import { readJsonlLines } from "./jsonl-lines.js";
 import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import {
   addDailyUsage,
@@ -594,10 +594,9 @@ async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
   }
 }
 
-function readSessionLines(filePath: string): readline.Interface {
+function readSessionLines(filePath: string): AsyncGenerator<string> {
   const file = fs.createReadStream(filePath);
-  const input = filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? pipeline(file, zlib.createZstdDecompress(), () => {}) : file;
-  return readline.createInterface({ input, crlfDelay: Infinity });
+  return readJsonlLines(filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? pipeline(file, zlib.createZstdDecompress(), () => {}) : file);
 }
 
 async function parseSessionFile(

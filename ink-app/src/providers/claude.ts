@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { promisify } from "node:util";
 import {
   UsageProviderBase,
@@ -22,6 +21,7 @@ import {
   type UsageTotals
 } from "./contract.js";
 import { asRecord, numberOrZero } from "./limits.js";
+import { readJsonlLines } from "./jsonl-lines.js";
 import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import {
   readClaudeLimitSamples,
@@ -658,8 +658,7 @@ async function loadParsedClaudeSessionFiles(
 }
 
 async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFile> {
-  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-  const lineReader = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const lineReader = readJsonlLines(fs.createReadStream(filePath));
 
   let linesRead = 0;
   let malformedLines = 0;

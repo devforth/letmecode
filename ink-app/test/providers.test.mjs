@@ -3058,6 +3058,33 @@ test("CodexUsageProvider reads zstd-compressed rollouts and prefers their plain 
   });
 });
 
+test("CodexUsageProvider splits JSONL only on newlines, keeping U+2028 and U+2029 inside a line", async () => {
+  await withTempRoot(async (root) => {
+    const usage = { input_tokens: 1_000, cached_input_tokens: 0, output_tokens: 10, total_tokens: 1_010 };
+    const rollout = (id) => [
+      turnContext("gpt-6-astra"),
+      JSON.stringify({
+        timestamp: "2026-11-20T09:00:00.000Z",
+        type: "token_usage_record",
+        payload: { response_id: `${id}\u2028line\u2029paragraph`, usage }
+      })
+    ];
+    await writeSession(root, "2026/11/20/rollout-plain.jsonl", rollout("plain"));
+    await writeSession(root, "2026/11/20/rollout-cold.jsonl.zst", rollout("cold"));
+    await fs.writeFile(
+      path.join(root, ".codex", "sessions", "2026", "11", "20", "rollout-crlf.jsonl"),
+      [codexSessionMeta(codexAccountId), codexThreadSettings("default"), ...rollout("crlf")].join("\r\n")
+    );
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+
+    assert.equal(stats.summary.linesRead, 12);
+    assert.equal(stats.summary.tokenEvents, 3);
+    assert.equal(stats.summary.totals.inputTokens, 3_000);
+    assert.equal(stats.warnings.some((warning) => warning.includes("malformed")), false);
+  });
+});
+
 test("reportAnonymousUsage puts the response body of a rejected report into the error", async () => {
   await withTempRoot(async (root) => {
     await writeCodexAuth(root, codexAuth(codexAccountId, "ivan@devforth.io"));
