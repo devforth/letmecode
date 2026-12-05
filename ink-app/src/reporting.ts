@@ -2,7 +2,7 @@ import { request } from "node:https";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { LimitWindowRow, ModelUsageRow, ProviderStats } from "./providers/index.js";
+import type { LimitWindowRow, ProviderStats, ServiceTierUsageRow } from "./providers/index.js";
 import { resolveMeasuredUsedPercent } from "./providers/limits.js";
 
 const REPORTING_ENDPOINT = "https://devforth.io/admin/api/report_ussage_anonymous";
@@ -26,8 +26,14 @@ export type UsageRaw = {
   input_cache_read: number;
 };
 
+export type UsageRawServiceTier = UsageRaw & {
+  price_multiplier: number;
+};
+
 export type UsageRawByModel = {
-  [modelId: string]: UsageRaw;
+  [modelId: string]: {
+    [serviceTier: string]: UsageRawServiceTier;
+  };
 };
 
 export type AnonymousUsageReport = {
@@ -215,16 +221,20 @@ function truncateSchemaString(value: string, maxLength: number): string {
   return value.length > maxLength ? value.slice(0, maxLength) : value;
 }
 
-function buildUsageRaw(modelUsage: ModelUsageRow[]): UsageRawByModel {
+function buildUsageRaw(modelUsage: ServiceTierUsageRow[]): UsageRawByModel {
   const usageRaw: UsageRawByModel = {};
 
   for (const row of modelUsage) {
     usageRaw[row.modelId] = {
-      output: row.totals.outputTokens,
-      input_non_cache: row.totals.inputTokens,
-      input_cache_w5m: row.totals.cacheWrite5mInputTokens,
-      input_cache_w1h: row.totals.cacheWrite1hInputTokens,
-      input_cache_read: row.totals.cacheReadInputTokens
+      ...usageRaw[row.modelId],
+      [row.serviceTier]: {
+        price_multiplier: row.priceMultiplier,
+        output: row.totals.outputTokens,
+        input_non_cache: row.totals.inputTokens,
+        input_cache_w5m: row.totals.cacheWrite5mInputTokens,
+        input_cache_w1h: row.totals.cacheWrite1hInputTokens,
+        input_cache_read: row.totals.cacheReadInputTokens
+      }
     };
   }
 

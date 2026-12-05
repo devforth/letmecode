@@ -21,6 +21,13 @@ export type ModelUsageRow = {
   totals: UsageTotals;
 };
 
+export type ServiceTierUsageRow = ModelUsageRow & {
+  serviceTier: string;
+  priceMultiplier: number;
+};
+
+export const STANDARD_SERVICE_TIER = "standard";
+
 export type DailyUsageRow = {
   dayKey: string;
   firstEventUtcIso: string | null;
@@ -52,7 +59,7 @@ export type LimitWindowRow = {
   measuredUsedPercent?: number | null;
   pairedUsageStartUtcIso?: string;
   totals: UsageTotals;
-  modelUsage: ModelUsageRow[];
+  modelUsage: ServiceTierUsageRow[];
   eventCount: number;
 };
 
@@ -156,4 +163,23 @@ export function sumUsageTotals(rows: UsageTotals[]): UsageTotals {
   }
 
   return totals;
+}
+
+export function standardServiceTierUsage(row: ModelUsageRow): ServiceTierUsageRow {
+  return { ...row, serviceTier: STANDARD_SERVICE_TIER, priceMultiplier: 1 };
+}
+
+export function sumServiceTierUsage(rows: ServiceTierUsageRow[]): ServiceTierUsageRow[] {
+  const byServiceTier = new Map<string, ServiceTierUsageRow>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.modelId, row.serviceTier]);
+    const existing = byServiceTier.get(key);
+    if (existing) {
+      addUsageTotals(existing.totals, row.totals);
+    } else {
+      byServiceTier.set(key, { ...row, totals: cloneUsageTotals(row.totals) });
+    }
+  }
+
+  return [...byServiceTier.values()].sort((left, right) => right.totals.estimatedCredits - left.totals.estimatedCredits);
 }

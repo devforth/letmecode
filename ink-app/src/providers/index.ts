@@ -42,5 +42,6 @@ export type {
   ProviderStatsOptions,
   ProviderTraceLogger,
   ProviderSummary,
+  ServiceTierUsageRow,
   UsageTotals
 } from "./contract.js";

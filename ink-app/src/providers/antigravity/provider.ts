@@ -3,6 +3,7 @@ import {
   UsageProviderBase,
   addUsageTotals,
   createEmptyUsageTotals,
+  standardServiceTierUsage,
   sumUsageTotals,
   type LimitWindowRow,
   type ModelUsageRow,
@@ -287,10 +288,7 @@ function buildAntigravityLimitWindow(
   }
 
   const modelUsage = [...byModel.entries()]
-    .map<ModelUsageRow>(([modelId, totals]) => ({
-      modelId,
-      totals
-    }))
+    .map(([modelId, totals]) => standardServiceTierUsage({ modelId, totals }))
     .sort(
       (left, right) =>
         right.totals.estimatedCredits -

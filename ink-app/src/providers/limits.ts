@@ -2,10 +2,10 @@ import {
   addUsageTotals,
   cloneUsageTotals,
   createEmptyUsageTotals,
+  sumServiceTierUsage,
   type LimitWindowRow,
   type LimitWindowScope,
-  type ModelUsageRow,
-  type UsageTotals
+  type ServiceTierUsageRow
 } from "./contract.js";
 
 type LimitWindowAggregate = {
@@ -21,9 +21,8 @@ type LimitWindowAggregate = {
   maxUsedPercent: number;
   events: Array<{
     eventTimeMs: number;
-    modelId: string;
     usedPercent: number;
-    totals: UsageTotals;
+    usage: ServiceTierUsageRow;
   }>;
 };
 
@@ -139,8 +138,7 @@ export function applyRateLimits(
   windows: LimitWindowAggregates,
   rateLimits: Record<string, unknown> | null,
   eventTimeMs: number,
-  modelId: string,
-  deltaTotals: UsageTotals,
+  usage: ServiceTierUsageRow,
   planTypes: Set<string>
 ): void {
   if (!rateLimits) {
@@ -151,8 +149,8 @@ export function applyRateLimits(
     planTypes.add(rateLimits.plan_type);
   }
 
-  upsertWindow(windows, "primary", rateLimits, asRecord(rateLimits.primary), eventTimeMs, modelId, deltaTotals);
-  upsertWindow(windows, "secondary", rateLimits, asRecord(rateLimits.secondary), eventTimeMs, modelId, deltaTotals);
+  upsertWindow(windows, "primary", rateLimits, asRecord(rateLimits.primary), eventTimeMs, usage);
+  upsertWindow(windows, "secondary", rateLimits, asRecord(rateLimits.secondary), eventTimeMs, usage);
 }
 
 export function buildWindowLists(windows: LimitWindowAggregates): [LimitWindowRow[], LimitWindowRow[]] {
@@ -265,10 +263,7 @@ function collapseNearbyWindows(rows: LimitWindowRow[]): LimitWindowRow[] {
       collapsed.set(key, {
         ...row,
         totals: cloneUsageTotals(row.totals),
-        modelUsage: row.modelUsage.map((entry) => ({
-          modelId: entry.modelId,
-          totals: cloneUsageTotals(entry.totals)
-        }))
+        modelUsage: sumServiceTierUsage(row.modelUsage)
       });
       continue;
     }
@@ -288,7 +283,7 @@ function collapseNearbyWindows(rows: LimitWindowRow[]): LimitWindowRow[] {
         ? 0
         : clampUsedPercent(existing.maxUsedPercent - existing.minUsedPercent);
     addUsageTotals(existing.totals, row.totals);
-    existing.modelUsage = mergeModelUsageRows(existing.modelUsage, row.modelUsage);
+    existing.modelUsage = sumServiceTierUsage([...existing.modelUsage, ...row.modelUsage]);
     existing.eventCount = existing.totals.eventCount;
   }
 
@@ -296,17 +291,12 @@ function collapseNearbyWindows(rows: LimitWindowRow[]): LimitWindowRow[] {
 }
 
 function computeWindowUsage(
-  events: Array<{
-    eventTimeMs: number;
-    modelId: string;
-    usedPercent: number;
-    totals: UsageTotals;
-  }>
-): { totals: UsageTotals; modelUsage: ModelUsageRow[]; measuredUsedPercent: number } {
+  events: LimitWindowAggregate["events"]
+): Pick<LimitWindowRow, "totals" | "modelUsage"> & { measuredUsedPercent: number } {
   // Session files are not guaranteed to be parsed in timestamp order, so
   // saturation has to be applied after we sort the captured window events.
   const totals = createEmptyUsageTotals();
-  const byModel = new Map<string, UsageTotals>();
+  const includedUsage: ServiceTierUsageRow[] = [];
   const sortedEvents = [...events].sort((left, right) => left.eventTimeMs - right.eventTimeMs);
   const baselinePercent = clampUsedPercent(sortedEvents[0]?.usedPercent ?? 0);
   // Each rate-limit snapshot is recorded after the usage event on the same
@@ -321,8 +311,8 @@ function computeWindowUsage(
   for (const [index, event] of sortedEvents.entries()) {
     sawBelowCap ||= event.usedPercent < 100;
     if (index >= firstIncludedIndex && !isExhausted) {
-      addUsageTotals(totals, event.totals);
-      addWindowModelUsage(byModel, event.modelId, event.totals);
+      addUsageTotals(totals, event.usage.totals);
+      includedUsage.push(event.usage);
       highestIncludedPercent = Math.max(highestIncludedPercent, clampUsedPercent(event.usedPercent));
       if (sawBelowCap && event.usedPercent >= 100) {
         isExhausted = true;
@@ -332,7 +322,7 @@ function computeWindowUsage(
 
   return {
     totals,
-    modelUsage: buildModelUsageRows(byModel),
+    modelUsage: sumServiceTierUsage(includedUsage),
     measuredUsedPercent: clampUsedPercent(highestIncludedPercent - baselinePercent)
   };
 }
@@ -367,8 +357,7 @@ function upsertWindow(
   rateLimits: Record<string, unknown>,
   window: Record<string, unknown> | null,
   eventTimeMs: number,
-  modelId: string,
-  deltaTotals: UsageTotals
+  usage: ServiceTierUsageRow
 ): void {
   if (!window) {
     return;
@@ -397,7 +386,7 @@ function upsertWindow(
       lastSeenMs: eventTimeMs,
       minUsedPercent: usedPercent,
       maxUsedPercent: usedPercent,
-      events: [{ eventTimeMs, modelId, usedPercent, totals: cloneUsageTotals(deltaTotals) }]
+      events: [{ eventTimeMs, usedPercent, usage }]
     });
     return;
   }
@@ -408,31 +397,5 @@ function upsertWindow(
   existing.lastSeenMs = Math.max(existing.lastSeenMs, eventTimeMs);
   existing.minUsedPercent = Math.min(existing.minUsedPercent, usedPercent);
   existing.maxUsedPercent = Math.max(existing.maxUsedPercent, usedPercent);
-  existing.events.push({ eventTimeMs, modelId, usedPercent, totals: cloneUsageTotals(deltaTotals) });
-}
-
-function addWindowModelUsage(byModel: Map<string, UsageTotals>, modelId: string, totals: UsageTotals): void {
-  const existing = byModel.get(modelId);
-  if (!existing) {
-    byModel.set(modelId, cloneUsageTotals(totals));
-    return;
-  }
-
-  addUsageTotals(existing, totals);
-}
-
-function buildModelUsageRows(byModel: Map<string, UsageTotals>): ModelUsageRow[] {
-  return [...byModel.entries()]
-    .map<ModelUsageRow>(([modelId, totals]) => ({ modelId, totals }))
-    .sort((left, right) => right.totals.estimatedCredits - left.totals.estimatedCredits);
-}
-
-function mergeModelUsageRows(left: ModelUsageRow[], right: ModelUsageRow[]): ModelUsageRow[] {
-  const byModel = new Map<string, UsageTotals>();
-
-  for (const row of [...left, ...right]) {
-    addWindowModelUsage(byModel, row.modelId, row.totals);
-  }
-
-  return buildModelUsageRows(byModel);
+  existing.events.push({ eventTimeMs, usedPercent, usage });
 }

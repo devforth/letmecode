@@ -2336,6 +2336,55 @@ test("CodexUsageProvider applies recorded processing tiers and web-search call c
   });
 });
 
+test("CodexUsageProvider reports usage per logged service tier with the official multiplier", async () => {
+  await withTempRoot(async (root) => {
+    const usage = { input_tokens: 200_000, cached_input_tokens: 0, output_tokens: 100_000, total_tokens: 300_000 };
+    const turn = (second, usedPercent) =>
+      tokenEvent({
+        timestamp: `2026-09-05T12:00:0${second}.000Z`,
+        total: usage,
+        last: usage,
+        primary: { used_percent: usedPercent, window_minutes: 300, resets_at: 1_788_633_001 }
+      });
+
+    await writeSession(root, "2026/09/05/service-tiers.jsonl", [
+      turnContext("gpt-6.2-sol"),
+      turn(0, 10),
+      turn(1, 12),
+      codexThreadSettings("priority"),
+      turn(2, 14),
+      codexThreadSettings("ultrafast"),
+      turn(3, 18),
+      turnContext("gpt-6-astra"),
+      turn(4, 25),
+      turnContext("gpt-5.6-sol"),
+      turn(5, 26),
+      turnContext("gpt-5.5"),
+      codexThreadSettings("priority"),
+      turn(6, 30)
+    ]);
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    assert.equal(stats.summary.tokenEvents, 6);
+    const [report] = await buildAnonymousUsageReports([
+      { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
+    ]);
+    const tokens = { output: 100_000, input_non_cache: 200_000, input_cache_w5m: 0, input_cache_w1h: 0, input_cache_read: 0 };
+
+    assert.equal(report.used_percents, 20);
+    assert.equal(report.value_dollars, 60.4);
+    assert.deepEqual(report.usage_raw, {
+      "gpt-6.2-sol": {
+        default: { price_multiplier: 1, ...tokens },
+        priority: { price_multiplier: 2, ...tokens },
+        ultrafast: { price_multiplier: 3, ...tokens }
+      },
+      "gpt-6-astra": { ultrafast: { price_multiplier: 6, ...tokens } },
+      "gpt-5.5": { priority: { price_multiplier: 2.5, ...tokens } }
+    });
+  });
+});
+
 test("CodexUsageProvider consumes canonical usage records without double-counting token_count mirrors", async () => {
   await withTempRoot(async (root) => {
     const recoveredUsage = {
@@ -2939,6 +2988,47 @@ test("ClaudeUsageProvider prices fast mode and metered web searches", async () =
     assert.ok(Math.abs(creditsByModel["claude-opus-5"] - 6_002) < 1e-9);
     // ($8 input + $40 output) * 2 fast = $96.
     assert.ok(Math.abs(creditsByModel["claude-fable-5-2"] - 9_600) < 1e-9);
+  });
+});
+
+test("ClaudeUsageProvider reports standard and fast usage of each model apart", async () => {
+  await withTempRoot(async (root) => {
+    await writeClaudeAccount(root);
+    const turn = (requestId, model, speed) =>
+      claudeAssistantEvent({
+        timestamp: "2026-12-04T09:00:00.000Z",
+        requestId,
+        messageId: `msg-${requestId}`,
+        model,
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        speed
+      });
+    await writeClaudeSession(root, "sample-project/speeds.jsonl", [
+      claudeSessionOwner(),
+      turn("opus-standard", "claude-opus-5-5", "standard"),
+      turn("opus-fast", "claude-opus-5-5", "fast"),
+      turn("fable-fast", "claude-fable-5-2", "fast"),
+      turn("opus-turbo", "claude-opus-5-5", "turbo")
+    ]);
+
+    const stats = await new ClaudeUsageProvider({
+      root,
+      readUsageCommandOutput: claudeUsageOutput(claudeLimit("session", 12, "2026-12-04T12:00:00+00:00")),
+      now: () => new Date("2026-12-04T10:00:00.000Z")
+    }).getStats();
+    const [report] = await buildAnonymousUsageReports([stats]);
+    const tokens = { output: 10_000, input_non_cache: 100_000, input_cache_w5m: 0, input_cache_w1h: 0, input_cache_read: 0 };
+
+    assert.equal(stats.summary.tokenEvents, 3);
+    assert.equal(report.value_dollars, 4.2);
+    assert.deepEqual(report.usage_raw, {
+      "claude-opus-5-5": {
+        standard: { price_multiplier: 1, ...tokens },
+        fast: { price_multiplier: 2, ...tokens }
+      },
+      "claude-fable-5-2": { fast: { price_multiplier: 2, ...tokens } }
+    });
   });
 });
 
@@ -3837,6 +3927,8 @@ test("buildAnonymousUsageReports derives used percents for saturated and live wi
           modelUsage: [
             {
               modelId: "gpt-5.5",
+              serviceTier: "priority",
+              priceMultiplier: 2.5,
               totals: {
                 inputTokens: 0,
                 outputTokens: 0,
@@ -3852,6 +3944,8 @@ test("buildAnonymousUsageReports derives used percents for saturated and live wi
             },
             {
               modelId: "gpt-5.4-mini",
+              serviceTier: "default",
+              priceMultiplier: 1,
               totals: {
                 inputTokens: 0,
                 outputTokens: 0,
@@ -3929,6 +4023,8 @@ test("buildAnonymousUsageReports derives used percents for saturated and live wi
           modelUsage: [
             {
               modelId: "claude-sonnet-4-6",
+              serviceTier: "standard",
+              priceMultiplier: 1,
               totals: {
                 inputTokens: 11,
                 outputTokens: 22,
@@ -3974,18 +4070,24 @@ test("buildAnonymousUsageReports derives used percents for saturated and live wi
         value_dollars: 2.5,
         usage_raw: {
           "gpt-5.5": {
-            output: 0,
-            input_non_cache: 0,
-            input_cache_read: 0,
-            input_cache_w5m: 0,
-            input_cache_w1h: 0
+            priority: {
+              price_multiplier: 2.5,
+              output: 0,
+              input_non_cache: 0,
+              input_cache_read: 0,
+              input_cache_w5m: 0,
+              input_cache_w1h: 0
+            }
           },
           "gpt-5.4-mini": {
-            output: 0,
-            input_non_cache: 0,
-            input_cache_read: 0,
-            input_cache_w5m: 0,
-            input_cache_w1h: 0
+            default: {
+              price_multiplier: 1,
+              output: 0,
+              input_non_cache: 0,
+              input_cache_read: 0,
+              input_cache_w5m: 0,
+              input_cache_w1h: 0
+            }
           }
         }
       },
@@ -3997,18 +4099,21 @@ test("buildAnonymousUsageReports derives used percents for saturated and live wi
         value_dollars: 0.5,
         usage_raw: {
           "claude-sonnet-4-6": {
-            output: 22,
-            input_non_cache: 11,
-            input_cache_read: 33,
-            input_cache_w5m: 44,
-            input_cache_w1h: 55
+            standard: {
+              price_multiplier: 1,
+              output: 22,
+              input_non_cache: 11,
+              input_cache_read: 33,
+              input_cache_w5m: 44,
+              input_cache_w1h: 55
+            }
           }
         }
       }
     ]
   );
-  assert.equal("input_cache_w5m" in reports[0].usage_raw["gpt-5.5"], true);
-  assert.equal("input_cache_w1h" in reports[0].usage_raw["gpt-5.5"], true);
+  assert.equal("input_cache_w5m" in reports[0].usage_raw["gpt-5.5"].priority, true);
+  assert.equal("input_cache_w1h" in reports[0].usage_raw["gpt-5.5"].priority, true);
   assert.equal(reports[0].letmecode_version.length > 0, true);
 });
 
@@ -4067,6 +4172,8 @@ test("buildAnonymousUsagePayload wraps reports in a data array", async () => {
           modelUsage: [
             {
               modelId: "gpt-5.5",
+              serviceTier: "default",
+              priceMultiplier: 1,
               totals: {
                 inputTokens: 12,
                 outputTokens: 34,
@@ -4101,15 +4208,18 @@ test("buildAnonymousUsagePayload wraps reports in a data array", async () => {
   assert.equal("modelType" in payload.data[0], false);
   assert.deepEqual(payload.data[0].usage_raw, {
     "gpt-5.5": {
-      output: 34,
-      input_non_cache: 12,
-      input_cache_read: 56,
-      input_cache_w5m: 0,
-      input_cache_w1h: 0
+      default: {
+        price_multiplier: 1,
+        output: 34,
+        input_non_cache: 12,
+        input_cache_read: 56,
+        input_cache_w5m: 0,
+        input_cache_w1h: 0
+      }
     }
   });
-  assert.equal("input_cache_w5m" in payload.data[0].usage_raw["gpt-5.5"], true);
-  assert.equal("input_cache_w1h" in payload.data[0].usage_raw["gpt-5.5"], true);
+  assert.equal("input_cache_w5m" in payload.data[0].usage_raw["gpt-5.5"].default, true);
+  assert.equal("input_cache_w1h" in payload.data[0].usage_raw["gpt-5.5"].default, true);
 });
 
 test("buildAnonymousUsagePayload reports paired windows above zero and cumulative windows above three percent", async () => {

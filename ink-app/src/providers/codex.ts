@@ -28,6 +28,7 @@ import {
 import {
   fetchModelPricing,
   modelCostCredits,
+  modelPricingSlug,
   type ModelPricing
 } from "./pricing.js";
 
@@ -44,6 +45,20 @@ gpt-5.3-codex 1.75 / 0.175 / 0 / 14
 gpt-5.2 1.75 / 0.175 / 0 / 14
 Columns: input / cache read / cache write / output.
 */
+
+const SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, number> = {
+  default: 1,
+  flex: 0.5,
+  priority: 2,
+  fast: 2
+};
+const MODEL_SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
+  "gpt-5-5": { priority: 2.5, fast: 2.5 },
+  "gpt-6-astra": { ultrafast: 6 },
+  "gpt-6-1-sol": { ultrafast: 6 },
+  "gpt-6-2-astra": { ultrafast: 3 },
+  "gpt-6-2-sol": { ultrafast: 3 }
+};
 
 type RawUsage = {
   inputTokens: number;
@@ -66,7 +81,7 @@ type CodexUsageEvent = {
   usage: RawUsage;
   eventTimeMs: number;
   rateLimits: Record<string, unknown> | null;
-  serviceTier?: string;
+  serviceTier: string;
   webSearchCalls: number;
 };
 
@@ -139,12 +154,13 @@ export class CodexUsageProvider extends UsageProviderBase {
     }
 
     for (const event of events) {
+      const priceMultiplier = serviceTierPriceMultiplier(event.modelId, event.serviceTier);
       const deltaTotals = createUsageTotalsForModel(
         event.modelId,
         event.usage,
         knownModels,
         pricing,
-        event.serviceTier
+        priceMultiplier
       );
       deltaTotals.estimatedCredits += event.webSearchCalls;
       if (!hasCountedRawUsage(event.usage) && event.webSearchCalls > 0) {
@@ -162,8 +178,7 @@ export class CodexUsageProvider extends UsageProviderBase {
         windows,
         event.rateLimits,
         safeEventTimeMs,
-        event.modelId,
-        deltaTotals,
+        { modelId: event.modelId, serviceTier: event.serviceTier, priceMultiplier, totals: deltaTotals },
         planTypes
       );
     }
@@ -381,7 +396,7 @@ function creditsFor(
   modelId: string,
   usage: RawUsage,
   pricing: Map<string, ModelPricing>,
-  serviceTier?: string
+  priceMultiplier: number
 ): number | undefined {
   const { inputTokens, cacheReadInputTokens, cacheWriteInputTokens } = resolveCodexInputBreakdown(usage);
   const credits = modelCostCredits(
@@ -394,26 +409,13 @@ function creditsFor(
       cacheWrite1hInputTokens: 0
     }
   );
-  return credits === undefined
-    ? undefined
-    : credits * serviceTierPriceMultiplier(serviceTier);
+  return credits === undefined ? undefined : credits * priceMultiplier;
 }
 
-function serviceTierPriceMultiplier(serviceTier?: string): number {
-  switch (serviceTier?.trim().toLowerCase()) {
-    case "fast":
-    case "priority":
-      return 2;
-    case "flex":
-      return 0.5;
-    default:
-      return 1;
-  }
-}
-
-function isSupportedServiceTier(serviceTier?: string): boolean {
-  return ["default", "priority", "fast", "flex"].includes(
-    serviceTier?.trim().toLowerCase() ?? ""
+function serviceTierPriceMultiplier(modelId: string, serviceTier: string): number {
+  return (
+    MODEL_SERVICE_TIER_PRICE_MULTIPLIERS[modelPricingSlug(pricingModelId(modelId))]?.[serviceTier] ??
+    SERVICE_TIER_PRICE_MULTIPLIERS[serviceTier]
   );
 }
 
@@ -464,11 +466,11 @@ function createUsageTotalsForModel(
   usage: RawUsage,
   knownModels: Map<string, CodexModelMetadata>,
   pricing: Map<string, ModelPricing>,
-  serviceTier?: string
+  priceMultiplier: number
 ): UsageTotals {
   const resolvedModelId = modelId || "unknown";
   const deltaTotals = rawUsageToTotals(usage);
-  const estimatedCredits = creditsFor(resolvedModelId, usage, pricing, serviceTier);
+  const estimatedCredits = creditsFor(resolvedModelId, usage, pricing, priceMultiplier);
   deltaTotals.estimatedCredits = estimatedCredits ?? 0;
   deltaTotals.eventCount = 1;
   if (estimatedCredits === undefined && !isAssumedZeroRatedCodexModel(resolvedModelId, knownModels)) {
@@ -549,7 +551,7 @@ async function parseSessionFile(
     // Current-format-only policy: without the applied tier the exact cost is
     // unknowable. Silently ignore the event instead of guessing Standard or
     // carrying compatibility warnings for legacy rollout formats.
-    if (!isSupportedServiceTier(serviceTier)) {
+    if (!serviceTier || !serviceTierPriceMultiplier(modelId, serviceTier)) {
       return;
     }
     if (!hasCountedRawUsage(usage) && webSearchCalls === 0) {

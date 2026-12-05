@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   UsageProviderBase,
   createEmptyUsageTotals,
+  standardServiceTierUsage,
   type LimitWindowRow,
   type ProviderStats,
   type ProviderStatsOptions
@@ -260,7 +261,7 @@ function buildLimitWindows(
       const windowEvents = filterCopilotUsageEvents(events, billing.startMs, billing.endMs);
       const windowUsage = aggregateCopilotUsage(windowEvents, pricing);
       totals = windowUsage.summaryTotals;
-      modelUsage = windowUsage.modelUsage;
+      modelUsage = windowUsage.modelUsage.map(standardServiceTierUsage);
       eventCount = windowUsage.tokenEvents;
 
       if (windowEvents.length > 0) {

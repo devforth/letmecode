@@ -9,12 +9,14 @@ import {
   UsageProviderBase,
   addUsageTotals,
   createEmptyUsageTotals,
+  sumServiceTierUsage,
   sumUsageTotals,
   type LimitWindowRow,
   type ModelUsageRow,
   type ProviderStatsOptions,
   type ProviderStats,
   type ProviderTraceLogger,
+  type ServiceTierUsageRow,
   type UsageTotals
 } from "./contract.js";
 import { asRecord, numberOrZero } from "./limits.js";
@@ -36,7 +38,10 @@ import {
 
 const execFileAsync = promisify(execFile);
 const EMPTY_MODEL_PRICING: ReadonlyMap<string, ModelPricing> = new Map();
-const CLAUDE_FAST_MODE_PRICE_MULTIPLIER = 2;
+const CLAUDE_SPEED_PRICE_MULTIPLIERS: Record<string, number> = {
+  standard: 1,
+  fast: 2
+};
 const CLAUDE_PERCENT_PRECISION_SCALE = 10;
 const CLAUDE_LIMIT_WINDOW_MINUTES: Record<string, number> = {
   session: 5 * 60,
@@ -444,7 +449,7 @@ function creditsFor(
   // reports (e.g. "us", "US"), so compare case-insensitively.
   const inferenceMultiplier =
     usage.inferenceGeo.trim().toLowerCase() === "us" ? 1.1 : 1;
-  const speedMultiplier = usage.speed === "fast" ? CLAUDE_FAST_MODE_PRICE_MULTIPLIER : 1;
+  const speedMultiplier = CLAUDE_SPEED_PRICE_MULTIPLIERS[usage.speed];
   const tokenCostCredits = modelCostCredits(pricing.get(modelId), {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
@@ -734,6 +739,7 @@ function isCurrentClaudeUsageEvent(
     message.id.length > 0 &&
     typeof usage.service_tier === "string" &&
     typeof usage.speed === "string" &&
+    usage.speed in CLAUDE_SPEED_PRICE_MULTIPLIERS &&
     typeof usage.inference_geo === "string" &&
     asRecord(usage.cache_creation) !== null &&
     asRecord(usage.server_tool_use) !== null
@@ -1126,21 +1132,18 @@ function buildLiveLimitWindowRow(
     measuredUsedPercent: usedPercent > 0 && totals.estimatedCredits > 0 ? usedPercent : null,
     pairedUsageStartUtcIso: baseline?.sampledAt,
     totals,
-    modelUsage: buildModelUsageRowsForEvents(pairedEvents),
+    modelUsage: sumServiceTierUsage(pairedEvents.map(toServiceTierUsage)),
     eventCount: totals.eventCount
   };
 }
 
-function buildModelUsageRowsForEvents(events: ParsedUsageEvent[]): ModelUsageRow[] {
-  const byModel = new Map<string, UsageTotals>();
-
-  for (const event of events) {
-    addModelUsage(byModel, event.modelId, event.totals);
-  }
-
-  return [...byModel.entries()]
-    .map<ModelUsageRow>(([modelId, totals]) => ({ modelId, totals }))
-    .sort((left, right) => right.totals.estimatedCredits - left.totals.estimatedCredits);
+function toServiceTierUsage(event: ParsedUsageEvent): ServiceTierUsageRow {
+  return {
+    modelId: event.modelId,
+    serviceTier: event.usage.speed,
+    priceMultiplier: CLAUDE_SPEED_PRICE_MULTIPLIERS[event.usage.speed],
+    totals: event.totals
+  };
 }
 
 function toUtcIso(value: number): string {
