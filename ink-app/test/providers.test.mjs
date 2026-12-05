@@ -27,6 +27,7 @@ import {
   configureCopilotVsCodeLogging
 } from "../dist/providers/copilot.js";
 import { createProviders } from "../dist/providers/index.js";
+import { readWslWindowsHome } from "../dist/providers/local-homes.js";
 import {
   numberOrZero,
   estimateLimitFullValue,
@@ -3036,6 +3037,34 @@ test("CodexUsageProvider withholds a limit window that rollouts of two accounts 
     assert.equal(stats.primaryLimitWindows.length, 1);
     assert.equal(stats.primaryLimitWindows[0].userIdHash, null);
     assert.deepEqual(await buildAnonymousUsageReports([stats]), []);
+  });
+});
+
+test("readWslWindowsHome hands a non-ASCII Windows profile path to Codex and Claude intact", async () => {
+  await withTempRoot(async (root) => {
+    const windowsHome = path.join(root, "Іван");
+    const bin = path.join(root, "bin");
+    await writeExecutable(path.join(bin, "powershell.exe"), "#!/bin/sh\nprintf '%s\\r\\n' 'C:\\Users\\Іван'\n");
+    await writeExecutable(path.join(bin, "wslpath"), `#!/bin/sh\n[ "$2" = 'C:\\Users\\Іван' ] && echo '${windowsHome}'\n`);
+    await Promise.all([root, windowsHome].map((home) => fs.mkdir(path.join(home, ".claude", "projects"), { recursive: true })));
+    const { PATH, WSL_DISTRO_NAME = "" } = process.env;
+    Object.assign(process.env, { PATH: bin, WSL_DISTRO_NAME: "Ubuntu" });
+    try {
+      const codex = await new CodexUsageProvider({ root, readWindowsHome: readWslWindowsHome }).getStats();
+      const claude = await new ClaudeUsageProvider({
+        root,
+        readWindowsHome: readWslWindowsHome,
+        readUsageCommandOutput: claudeUsageOutput()
+      }).getStats();
+
+      assert.equal(codex.summary.rootPath, [path.join(root, ".codex"), path.join(windowsHome, ".codex")].join(", "));
+      assert.equal(
+        claude.summary.rootPath,
+        [path.join(root, ".claude", "projects"), path.join(windowsHome, ".claude", "projects")].join(", ")
+      );
+    } finally {
+      Object.assign(process.env, { PATH, WSL_DISTRO_NAME });
+    }
   });
 });
 
