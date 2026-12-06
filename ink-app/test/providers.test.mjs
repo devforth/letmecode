@@ -2514,7 +2514,37 @@ test("CodexUsageProvider prices a tier at the served plan override until it ends
   }));
 });
 
-test("CodexUsageProvider withholds limit windows with usage that has no single official price", async () => {
+test("CodexUsageProvider reports a weekly window across an override end at the dollar-weighted multiplier", async () => {
+  await withPlanTierOverrides({ team: [teamFastOverride] }, () => withTempRoot(async (root) => {
+    const turn = (timestamp, usedPercent) =>
+      tokenEvent({
+        timestamp,
+        total: codexServiceTierUsage,
+        last: codexServiceTierUsage,
+        secondary: { used_percent: usedPercent, window_minutes: 7 * 24 * 60, resets_at: Date.parse("2027-01-04T00:00:00Z") / 1000 }
+      });
+    await writeSession(root, "2026/12/31/weekly-fast.jsonl", [
+      turnContext("gpt-6.2-astra"),
+      turn("2026-12-31T20:00:00.000Z", 10),
+      turn("2026-12-31T22:00:00.000Z", 12),
+      turn("2027-01-01T02:00:00.000Z", 16)
+    ], "priority");
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    const [report] = await buildAnonymousUsageReports([
+      { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
+    ]);
+
+    assert.equal(stats.limitsFailed, false);
+    assert.deepEqual(
+      [report.plan_id, report.window_start_utc_iso, report.window_end_utc_iso, report.used_percents, report.value_dollars],
+      ["team", "2026-12-28T00:00:00Z", "2027-01-04T00:00:00Z", 6, 21]
+    );
+    assert.equal(report.usage_raw["gpt-6.2-astra"].priority.price_multiplier, 1.5);
+  }));
+});
+
+test("CodexUsageProvider withholds limit windows with usage that has no official price", async () => {
   await withTempRoot(async (root) => {
     const turn = (timestamp, usedPercent, resetsAt, usage = codexServiceTierUsage) =>
       codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage, "plus");
@@ -2538,7 +2568,7 @@ test("CodexUsageProvider withholds limit windows with usage that has no single o
     const reports = await buildAnonymousUsageReports([
       { ...stats, analytics: { agentName: "Codex", userIdHash: "codex-user" } }
     ]);
-    const warning = stats.warnings.find((entry) => entry.startsWith("No single official price multiplier for:"));
+    const warning = stats.warnings.find((entry) => entry.startsWith("No official price multiplier for:"));
 
     assert.equal(stats.summary.tokenEvents, 6);
     assert.equal(stats.limitsFailed, true);
@@ -3460,7 +3490,7 @@ test("ClaudeUsageProvider withholds a limit window with an unpriced speed and ke
     lines.push(event("05", "claude-sonnet-4-6", "fast"), event("06", "claude-opus-5-5", "turbo"));
     await writeClaudeSession(root, "sample-project/speeds.jsonl", lines);
     const stats = await sampleClaudeWeek(root, 45, resetsAt, "2026-12-04T10:10:00.000Z");
-    const warning = stats.warnings.find((entry) => entry.startsWith("No single official price multiplier for:"));
+    const warning = stats.warnings.find((entry) => entry.startsWith("No official price multiplier for:"));
 
     assert.equal(stats.summary.tokenEvents, 3);
     assert.equal(stats.limitsFailed, true);

@@ -176,16 +176,25 @@ export function sumServiceTierUsage(rows: ServiceTierUsageRow[]): ServiceTierUsa
     const key = JSON.stringify([row.modelId, row.serviceTier]);
     const existing = byServiceTier.get(key);
     if (existing) {
+      existing.priceMultiplier = mergePriceMultipliers(existing, row);
       addUsageTotals(existing.totals, row.totals);
-      if (existing.priceMultiplier !== row.priceMultiplier) {
-        existing.priceMultiplier = null;
-      }
     } else {
       byServiceTier.set(key, { ...row, totals: cloneUsageTotals(row.totals) });
     }
   }
 
   return [...byServiceTier.values()].sort((left, right) => right.totals.estimatedCredits - left.totals.estimatedCredits);
+}
+
+function mergePriceMultipliers(left: ServiceTierUsageRow, right: ServiceTierUsageRow): number | null {
+  if (left.priceMultiplier === null || right.priceMultiplier === null) {
+    return null;
+  }
+  if (left.priceMultiplier === right.priceMultiplier) {
+    return left.priceMultiplier;
+  }
+  const credits = left.totals.estimatedCredits + right.totals.estimatedCredits;
+  return credits / (left.totals.estimatedCredits / left.priceMultiplier + right.totals.estimatedCredits / right.priceMultiplier);
 }
 
 export function unpricedServiceTierWarning(windows: LimitWindowRow[]): string | undefined {
@@ -196,6 +205,6 @@ export function unpricedServiceTierWarning(windows: LimitWindowRow[]): string | 
       .map((row) => `${row.modelId} ${row.serviceTier}`)
   );
   return unpriced.size > 0
-    ? `No single official price multiplier for: ${[...unpriced].join(", ")}. Limit windows with this usage are not reported.`
+    ? `No official price multiplier for: ${[...unpriced].join(", ")}. Limit windows with this usage are not reported.`
     : undefined;
 }
