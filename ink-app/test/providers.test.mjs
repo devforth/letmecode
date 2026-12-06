@@ -5519,6 +5519,21 @@ test("GrokBuildUsageProvider skips turns without modelUsage or endedAt, with inc
   });
 });
 
+test("GrokBuildUsageProvider skips a usage.json caught mid-write with a warning", async () => {
+  await withTempRoot(async (root) => {
+    const sessionsRoot = path.join(root, ".grok", "agent-host", "sessions");
+    const turns = [grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "done", turns);
+    await writeGrokSession(root, "writing", turns);
+    await fs.truncate(path.join(sessionsRoot, "writing", "usage.json"), 40);
+
+    const stats = await new GrokBuildUsageProvider({ root, readUsageCommandOutput: grokUsageOutput(12) }).getStats();
+
+    assert.deepEqual([stats.summary.filesScanned, stats.summary.tokenEvents, stats.summary.totals.inputTokens], [1, 1, 10_000]);
+    assert.deepEqual(stats.warnings, [`Skipped 1 malformed Grok Build usage.json file(s) under ${sessionsRoot}.`]);
+  });
+});
+
 test("letmecode --report exits 0 with Grok Build sessions but no local Grok sign-in", async () => {
   await withTempRoot(async (root) => {
     await writeGrokSession(root, "session", [

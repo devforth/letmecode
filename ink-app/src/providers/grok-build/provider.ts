@@ -60,7 +60,7 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
     const grokRoots = (await readLocalHomes(this.root, this.readWindowsHome, warnings, "Grok Build sessions")).map((home) =>
       path.join(home, ".grok")
     );
-    const files = (await Promise.all(grokRoots.map(readGrokUsageFiles))).flat();
+    const files = (await Promise.all(grokRoots.map((grokRoot) => readGrokUsageFiles(grokRoot, warnings)))).flat();
     const turnUsages = files.flatMap(grokTurnUsages);
     let pricing = new Map<string, ModelPricing>();
     try {

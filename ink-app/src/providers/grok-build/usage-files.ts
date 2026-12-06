@@ -25,18 +25,32 @@ export type GrokTurnUsage = {
   usage: GrokModelUsage;
 };
 
-export async function readGrokUsageFiles(grokRoot: string): Promise<GrokUsageFile[]> {
+export async function readGrokUsageFiles(grokRoot: string, warnings: string[]): Promise<GrokUsageFile[]> {
   const sessionsRoot = path.join(grokRoot, "agent-host", "sessions");
   const sessionIds = await fs.promises.readdir(sessionsRoot).catch(() => []);
-  const files = await Promise.all(
-    sessionIds.map((sessionId) =>
-      fs.promises.readFile(path.join(sessionsRoot, sessionId, "usage.json"), "utf8").then(
-        (text) => [JSON.parse(text) as GrokUsageFile],
-        () => []
+  const texts = (
+    await Promise.all(
+      sessionIds.map((sessionId) =>
+        fs.promises.readFile(path.join(sessionsRoot, sessionId, "usage.json"), "utf8").then(
+          (text) => [text],
+          () => []
+        )
       )
     )
-  );
-  return files.flat();
+  ).flat();
+  const files = texts.flatMap(parseGrokUsageFile);
+  if (files.length < texts.length) {
+    warnings.push(`Skipped ${texts.length - files.length} malformed Grok Build usage.json file(s) under ${sessionsRoot}.`);
+  }
+  return files;
+}
+
+function parseGrokUsageFile(text: string): GrokUsageFile[] {
+  try {
+    return [JSON.parse(text) as GrokUsageFile];
+  } catch {
+    return [];
+  }
 }
 
 export function grokTurnUsages(file: GrokUsageFile): GrokTurnUsage[] {
