@@ -1,7 +1,7 @@
 {
   "name": "letmecode",
   "version": "0.1.38",
-  "description": "Terminal AI usage dashboard for Codex, Claude, Copilot, and Antigravity.",
+  "description": "Terminal AI usage dashboard for Codex, Claude, Copilot, Antigravity, and Grok Build.",
   "author": "Devforth (https://devforth.io)",
   "license": "MIT",
   "packageManager": "pnpm@10.28.2",

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import https from "node:https";
@@ -5499,8 +5500,44 @@ test("GrokBuildUsageProvider does not run grok without Grok Build sessions", asy
   });
 });
 
+test("GrokBuildUsageProvider skips turns without modelUsage or endedAt, with incomplete usage or without model calls", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokSession(root, "session", [
+      grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)),
+      { ...grokTurn(2, "2026-12-06T14:04:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)), modelUsage: undefined },
+      { ...grokTurn(3, "2026-12-06T14:05:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)), usageIsIncomplete: true },
+      { ...grokTurn(4, "2026-12-06T14:06:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)), endedAt: undefined },
+      grokTurn(5, "2026-12-06T14:07:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100, 0))
+    ]);
+
+    const stats = await new GrokBuildUsageProvider({ root, readUsageCommandOutput: grokUsageOutput(12) }).getStats();
+
+    assert.equal(stats.summary.tokenEvents, 1);
+    assert.equal(stats.summary.totals.inputTokens, 10_000);
+    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 2.31) < 0.0000001);
+    assert.deepEqual(stats.dayUsage.map((day) => [day.dayKey, day.totals.eventCount]), [["2026-12-06", 1]]);
+  });
+});
+
+test("letmecode --report exits 0 with Grok Build sessions but no local Grok sign-in", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokSession(root, "session", [
+      { ...grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)), usageIsIncomplete: true }
+    ]);
+    const { WSL_DISTRO_NAME, GH_TOKEN, GITHUB_TOKEN, ...env } = process.env;
+
+    const result = spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "..", "bin", "letmecode.js"), "--report", "--no-usage"], {
+      env: { ...env, HOME: root },
+      encoding: "utf8"
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+});
+
 test("GrokBuildUsageProvider reports no window for a plan period it does not know yet", async () => {
   await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
     await writeGrokSession(root, "session", [grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))]);
 
     const stats = await new GrokBuildUsageProvider({ root, readUsageCommandOutput: grokUsageOutput(12, "weekly") }).getStats();

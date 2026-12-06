@@ -21,7 +21,7 @@ type LiveLimitEvent = {
   totals: UsageTotals;
 };
 
-export function toUtcIso(value: number): string {
+function toUtcIso(value: number): string {
   return new Date(value).toISOString().replace(".000Z", "Z");
 }
 

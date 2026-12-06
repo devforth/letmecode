@@ -13,8 +13,9 @@ export type GrokModelUsage = {
 
 type GrokUsageFile = {
   turns: Array<{
-    endedAt: string;
-    modelUsage: Record<string, GrokModelUsage>;
+    endedAt?: string;
+    usageIsIncomplete?: boolean;
+    modelUsage?: Record<string, GrokModelUsage>;
   }>;
 };
 
@@ -39,7 +40,11 @@ export async function readGrokUsageFiles(grokRoot: string): Promise<GrokUsageFil
 }
 
 export function grokTurnUsages(file: GrokUsageFile): GrokTurnUsage[] {
-  return file.turns.flatMap((turn) =>
-    Object.entries(turn.modelUsage).map(([modelId, usage]) => ({ timestampMs: Date.parse(turn.endedAt), modelId, usage }))
+  return file.turns.flatMap(({ endedAt, usageIsIncomplete, modelUsage }) =>
+    endedAt && modelUsage && !usageIsIncomplete
+      ? Object.entries(modelUsage)
+          .filter(([, usage]) => usage.modelCalls > 0)
+          .map(([modelId, usage]) => ({ timestampMs: Date.parse(endedAt), modelId, usage }))
+      : []
   );
 }

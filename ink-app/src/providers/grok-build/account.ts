@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const GROK_BINARY_NAME = process.platform === "win32" ? "grok.exe" : "grok";
+const GROK_CURSOR_AUTH_PREFIX = "cursor::";
 
 export type GrokPlanUsage = {
   status: string;
@@ -21,6 +22,7 @@ type GrokAuthEntry = {
 export async function runGrokUsageCommand(home: string): Promise<string> {
   const { stdout } = await execFileAsync(path.join(home, ".grok", "bin", GROK_BINARY_NAME), ["usage", "--json"], {
     encoding: "utf8",
+    env: { ...process.env, GROK_DISABLE_AUTOUPDATER: "1" },
     timeout: 60_000,
     windowsHide: true
   });
@@ -36,8 +38,10 @@ export function parseGrokPlanUsage(output: string): GrokPlanUsage {
 }
 
 export async function readGrokUserId(home: string): Promise<string | undefined> {
-  return fs.promises.readFile(path.join(home, ".grok", "auth.json"), "utf8").then(
-    (text) => Object.values(JSON.parse(text) as Record<string, GrokAuthEntry>)[0]?.user_id,
-    () => undefined
-  );
+  try {
+    const auth = JSON.parse(await fs.promises.readFile(path.join(home, ".grok", "auth.json"), "utf8")) as Record<string, GrokAuthEntry>;
+    return Object.entries(auth).find(([key]) => key.startsWith(GROK_CURSOR_AUTH_PREFIX))?.[1].user_id;
+  } catch {
+    return undefined;
+  }
 }

@@ -55,6 +55,7 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
   }
 
   async getStats(_options: ProviderStatsOptions = {}): Promise<ProviderStats> {
+    const now = this.now();
     const warnings: string[] = [];
     const grokRoots = (await readLocalHomes(this.root, this.readWindowsHome, warnings, "Grok Build sessions")).map((home) =>
       path.join(home, ".grok")
@@ -90,10 +91,11 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
       warnings.push(`No Grok Build session files found under ${grokRoots.join(", ")}.`);
     }
 
+    const userId = await readGrokUserId(this.root);
     let limitsFailed = false;
     const live =
-      files.length > 0
-        ? await this.readLiveLimit(events).catch((error: unknown) => {
+      files.length > 0 && userId
+        ? await this.readLiveLimit(events, now).catch((error: unknown) => {
             warnings.push(`Grok Build plan limits are unavailable: ${error instanceof Error ? error.message : String(error)}.`);
             limitsFailed = true;
             return undefined;
@@ -123,14 +125,14 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
       saveLimitBaselines: live ? saveLiveLimitBaselines(this.root, this.id, [live]) : undefined,
       analytics: {
         agentName,
-        userIdHash: buildUserIdHash([agentName, await readGrokUserId(this.root)])
+        userIdHash: buildUserIdHash([agentName, userId])
       }
     };
   }
 
-  private async readLiveLimit(events: GrokUsageEvent[]): Promise<LiveLimitWindow> {
+  private async readLiveLimit(events: GrokUsageEvent[], now: Date): Promise<LiveLimitWindow> {
     const usage = parseGrokPlanUsage(await this.readUsageCommandOutput());
-    const sample = createLimitSample(usage.plan, GROK_LIMIT_ID, usage.resetsAt, this.now(), usage.usedPercent);
+    const sample = createLimitSample(usage.plan, GROK_LIMIT_ID, usage.resetsAt, now, usage.usedPercent);
     const resetsAt = new Date(sample.resetsAt);
     return buildLiveLimitWindow({
       previousSamples: await readLimitSamples(this.root, this.id),
