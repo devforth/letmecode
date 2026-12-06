@@ -9,7 +9,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import { modelPricingRequests } from "./model-pricing.mock.mjs";
+import { installModelPricingMock, modelPricingRequests } from "./model-pricing.mock.mjs";
 import {
   AntigravityUsageProvider,
   parseAntigravityQuotaEntries
@@ -2436,6 +2436,17 @@ function codexServiceTierTurn(timestamp, usedPercent, resetsAt, usage, planType)
 
 const codexServiceTierUsage = { input_tokens: 200_000, cached_input_tokens: 0, output_tokens: 100_000, total_tokens: 300_000 };
 
+const teamFastOverride = { service_tiers: ["priority", "fast"], price_multiplier: 1, until: "2027-01-01T00:00:00Z" };
+
+async function withPlanTierOverrides(planTierOverrides, run) {
+  installModelPricingMock(planTierOverrides);
+  try {
+    await run();
+  } finally {
+    installModelPricingMock();
+  }
+}
+
 test("CodexUsageProvider prices gpt-6.2 Ultrafast included usage at 6x before and after March 1, 2027", async () => {
   await withTempRoot(async (root) => {
     const turn = (timestamp, usedPercent, resetsAt) =>
@@ -2464,8 +2475,8 @@ test("CodexUsageProvider prices gpt-6.2 Ultrafast included usage at 6x before an
   });
 });
 
-test("CodexUsageProvider prices Fast at the Standard rate on Business until 2027 and per model otherwise", async () => {
-  await withTempRoot(async (root) => {
+test("CodexUsageProvider prices a tier at the served plan override until it ends and per model otherwise", async () => {
+  await withPlanTierOverrides({ team: [teamFastOverride] }, () => withTempRoot(async (root) => {
     const turn = (timestamp, usedPercent, resetsAt, planType) =>
       codexServiceTierTurn(timestamp, usedPercent, resetsAt, codexServiceTierUsage, planType);
     await writeSession(root, "2026/12/31/fast.jsonl", [
@@ -2500,7 +2511,7 @@ test("CodexUsageProvider prices Fast at the Standard rate on Business until 2027
         ["team", "2027-01-01T00:00:00Z", { "gpt-6.2-astra": 1 }]
       ]
     );
-  });
+  }));
 });
 
 test("CodexUsageProvider withholds limit windows with usage that has no single official price", async () => {
@@ -2756,7 +2767,7 @@ test("CodexUsageProvider reads archived rollouts and skips inherited fork histor
     assert.equal(stats.summary.totals.cacheReadInputTokens, 5_000);
     assert.equal(stats.summary.totals.outputTokens, 5_000);
     assert.deepEqual(stats.summary.distinctModels, ["gpt-6-astra"]);
-    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 70.5) < 1e-9);
+    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 108.75) < 1e-9);
     assert.equal(stats.summary.rootPath, path.join(root, ".codex"));
   });
 });

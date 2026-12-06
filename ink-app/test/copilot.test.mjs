@@ -514,7 +514,9 @@ test("Copilot pricing is loaded from the public model-pricing API", async () => 
       inputCacheWrite5m: 12.5,
       inputCacheWrite1h: 20,
       output: 50,
-      longContext: null
+      serviceTiers: {},
+      longContext: null,
+      planTierOverrides: []
     }
   );
   assert.equal(modelPricingSlug("gpt-6-astra-2026-09-04"), "gpt-6-astra");

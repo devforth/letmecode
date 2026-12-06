@@ -19,20 +19,38 @@ export type ModelPricingSource =
   | "antigravity"
   | "grok_build";
 
+type ServiceTierPriceMultipliers = Record<string, number>;
+
 type ModelPricingRates = {
   input: number;
   output: number;
   inputCacheRead: number;
   inputCacheWrite5m: number | null;
   inputCacheWrite1h: number | null;
+  serviceTiers: ServiceTierPriceMultipliers;
 };
 
 export type ModelLongContextPricing = ModelPricingRates & {
   inputTokensThreshold: number;
 };
 
+type PlanTierOverride = {
+  planType: string;
+  serviceTiers: string[];
+  priceMultiplier: number;
+  untilMs: number;
+};
+
 export type ModelPricing = ModelPricingRates & {
   longContext: ModelLongContextPricing | null;
+  planTierOverrides: PlanTierOverride[];
+};
+
+type ServiceTierUse = {
+  planType?: string;
+  serviceTier: string;
+  eventTimeMs: number;
+  inputTokens: number;
 };
 
 export type ModelPricingRequest = {
@@ -43,21 +61,18 @@ export type ModelPricingRequest = {
   };
 };
 
-type ModelPricingResponseRow = {
-  slug: string;
+type ModelPricingResponseRates = {
   input: number;
   output: number;
   input_cache_read: number;
   input_cache_w5m: number | null;
   input_cache_w1h: number | null;
-  long_context: {
-    input_tokens_threshold: number;
-    input: number;
-    output: number;
-    input_cache_read: number;
-    input_cache_w5m: number | null;
-    input_cache_w1h: number | null;
-  } | null;
+  service_tiers: ServiceTierPriceMultipliers;
+};
+
+type ModelPricingResponseRow = ModelPricingResponseRates & {
+  slug: string;
+  long_context: (ModelPricingResponseRates & { input_tokens_threshold: number }) | null;
 };
 
 export type ModelPricingResponse = {
@@ -65,6 +80,7 @@ export type ModelPricingResponse = {
   currency: "USD";
   unit: "per_1M_tokens";
   models: ModelPricingResponseRow[];
+  plan_tier_overrides: Record<string, Array<{ service_tiers: string[]; price_multiplier: number; until: string }>>;
 };
 
 export type ModelPricingTransport = (
@@ -113,25 +129,23 @@ export async function fetchModelPricing(
     available_in: { main: [source], other: [] }
   };
   const response = await fetchCached(request);
+  const planTierOverrides = Object.entries(response.plan_tier_overrides).flatMap(([planType, overrides]) =>
+    overrides.map((override) => ({
+      planType,
+      serviceTiers: override.service_tiers,
+      priceMultiplier: override.price_multiplier,
+      untilMs: Date.parse(override.until)
+    }))
+  );
   const pricingBySlug = new Map(
     response.models.map((model) => [
       model.slug,
       {
-        input: model.input,
-        output: model.output,
-        inputCacheRead: model.input_cache_read,
-        inputCacheWrite5m: model.input_cache_w5m,
-        inputCacheWrite1h: model.input_cache_w1h,
+        ...pricingRates(model),
         longContext: model.long_context
-          ? {
-              inputTokensThreshold: model.long_context.input_tokens_threshold,
-              input: model.long_context.input,
-              output: model.long_context.output,
-              inputCacheRead: model.long_context.input_cache_read,
-              inputCacheWrite5m: model.long_context.input_cache_w5m,
-              inputCacheWrite1h: model.long_context.input_cache_w1h
-            }
-          : null
+          ? { ...pricingRates(model.long_context), inputTokensThreshold: model.long_context.input_tokens_threshold }
+          : null,
+        planTierOverrides
       }
     ] satisfies [string, ModelPricing])
   );
@@ -142,6 +156,27 @@ export async function fetchModelPricing(
       return pricing ? [[modelId, pricing]] : [];
     })
   );
+}
+
+function pricingRates(rates: ModelPricingResponseRates): ModelPricingRates {
+  return {
+    input: rates.input,
+    output: rates.output,
+    inputCacheRead: rates.input_cache_read,
+    inputCacheWrite5m: rates.input_cache_w5m,
+    inputCacheWrite1h: rates.input_cache_w1h,
+    serviceTiers: rates.service_tiers
+  };
+}
+
+export function serviceTierPriceMultiplier(pricing: ModelPricing | undefined, use: ServiceTierUse): number | null {
+  const override = pricing?.planTierOverrides.find(
+    (candidate) =>
+      candidate.planType === use.planType &&
+      candidate.serviceTiers.includes(use.serviceTier) &&
+      use.eventTimeMs < candidate.untilMs
+  );
+  return override?.priceMultiplier ?? (longContextPricing(pricing, use.inputTokens) ?? pricing)?.serviceTiers[use.serviceTier] ?? null;
 }
 
 export function longContextPricing(

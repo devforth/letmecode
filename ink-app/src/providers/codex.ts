@@ -31,9 +31,8 @@ import {
 } from "./daily.js";
 import {
   fetchModelPricing,
-  longContextPricing,
   modelCostCredits,
-  modelPricingSlug,
+  serviceTierPriceMultiplier,
   type ModelPricing
 } from "./pricing.js";
 
@@ -54,60 +53,6 @@ Columns: input / cache read / cache write / output.
 const ROLLOUT_SUFFIX = ".jsonl";
 const COMPRESSED_ROLLOUT_SUFFIX = ".zst";
 const DEFAULT_SERVICE_TIER = "default";
-const FAST_PRICE_MULTIPLIERS: Record<string, number> = {
-  "gpt-6-2-astra": 2,
-  "gpt-6-2-sol": 2,
-  "gpt-6-astra": 2.5,
-  "gpt-6-1-sol": 2.5,
-  "gpt-6-1-terra": 2.5,
-  "gpt-6-luna": 2.5,
-  "gpt-6-sol": 2.5,
-  "gpt-5-6-sol": 2,
-  "gpt-5-6-terra": 2,
-  "gpt-5-6-luna": 2,
-  "gpt-5-5": 2.5,
-  "gpt-5-4": 2,
-  "gpt-5-4-mini": 2,
-  "gpt-5-3-codex": 2,
-  "gpt-5-2": 2,
-  "gpt-5-1": 2,
-  "gpt-5": 2,
-  "gpt-5-mini": 1.8,
-  "gpt-4-1": 1.75,
-  "gpt-4-1-mini": 1.75,
-  "gpt-4o": 1.7,
-  "gpt-4o-mini": 5 / 3,
-  "o3": 1.75
-};
-const FLEX_MODELS = [
-  "gpt-6-astra",
-  "gpt-6-1-sol",
-  "gpt-6-1-terra",
-  "gpt-6-luna",
-  "gpt-6-sol",
-  "gpt-5-6-sol",
-  "gpt-5-6-terra",
-  "gpt-5-6-luna",
-  "gpt-5-5",
-  "gpt-5-4",
-  "gpt-5-4-mini",
-  "gpt-5-4-nano",
-  "gpt-5-2",
-  "gpt-5-1",
-  "gpt-5",
-  "gpt-5-mini",
-  "gpt-5-nano",
-  "o3"
-];
-const SERVICE_TIER_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
-  priority: FAST_PRICE_MULTIPLIERS,
-  fast: FAST_PRICE_MULTIPLIERS,
-  flex: Object.fromEntries(FLEX_MODELS.map((model) => [model, 0.5])),
-  ultrafast: { "gpt-6-astra": 8, "gpt-6-1-sol": 8, "gpt-6-2-astra": 6, "gpt-6-2-sol": 6 }
-};
-const SHORT_CONTEXT_ONLY_FAST_MODELS = ["gpt-5-5", "gpt-5-4"];
-const BUSINESS_FAST_PROMO_PLAN_TYPE = "team";
-const BUSINESS_FAST_PROMO_END_MS = Date.parse("2027-01-01T00:00:00Z");
 
 type RawUsage = {
   inputTokens: number;
@@ -212,7 +157,11 @@ export class CodexUsageProvider extends UsageProviderBase {
     }
 
     for (const event of events) {
-      const priceMultiplier = serviceTierPriceMultiplier(event, pricing);
+      const planType =
+        typeof event.rateLimits?.plan_type === "string"
+          ? event.rateLimits.plan_type
+          : undefined;
+      const priceMultiplier = eventPriceMultiplier(event, planType, pricing);
       const deltaTotals = createUsageTotalsForModel(
         event.modelId,
         event.usage,
@@ -224,10 +173,6 @@ export class CodexUsageProvider extends UsageProviderBase {
       if (!hasCountedRawUsage(event.usage) && event.webSearchCalls > 0) {
         deltaTotals.estimatedCreditsStatus = "known";
       }
-      const planType =
-        typeof event.rateLimits?.plan_type === "string"
-          ? event.rateLimits.plan_type
-          : undefined;
       const safeEventTimeMs = Number.isFinite(event.eventTimeMs) ? event.eventTimeMs : 0;
 
       addModelUsage(byModel, event.modelId, deltaTotals);
@@ -461,28 +406,19 @@ function creditsFor(
   return credits === undefined || priceMultiplier === null ? undefined : credits * priceMultiplier;
 }
 
-function serviceTierPriceMultiplier(event: CodexUsageEvent, pricing: Map<string, ModelPricing>): number | null {
-  if (event.serviceTier === DEFAULT_SERVICE_TIER) {
-    return 1;
-  }
-  const modelId = pricingModelId(event.modelId);
-  const model = modelPricingSlug(modelId);
-  const tierPriceMultipliers = SERVICE_TIER_PRICE_MULTIPLIERS[event.serviceTier];
-  if (
-    tierPriceMultipliers === FAST_PRICE_MULTIPLIERS &&
-    event.rateLimits?.plan_type === BUSINESS_FAST_PROMO_PLAN_TYPE &&
-    event.eventTimeMs < BUSINESS_FAST_PROMO_END_MS
-  ) {
-    return 1;
-  }
-  if (
-    tierPriceMultipliers === FAST_PRICE_MULTIPLIERS &&
-    SHORT_CONTEXT_ONLY_FAST_MODELS.includes(model) &&
-    longContextPricing(pricing.get(modelId), event.usage.inputTokens)
-  ) {
-    return null;
-  }
-  return tierPriceMultipliers?.[model] ?? null;
+function eventPriceMultiplier(
+  event: CodexUsageEvent,
+  planType: string | undefined,
+  pricing: Map<string, ModelPricing>
+): number | null {
+  return event.serviceTier === DEFAULT_SERVICE_TIER
+    ? 1
+    : serviceTierPriceMultiplier(pricing.get(pricingModelId(event.modelId)), {
+        planType,
+        serviceTier: event.serviceTier,
+        eventTimeMs: event.eventTimeMs,
+        inputTokens: event.usage.inputTokens
+      });
 }
 
 function pricingModelId(modelId: string): string {

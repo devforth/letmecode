@@ -65,6 +65,34 @@ const longContextPrices = {
   "grok-4-7": [200_000, 4, 1, 0, 0, 12]
 };
 
+const fast = (priceMultiplier) => ({ priority: priceMultiplier, fast: priceMultiplier });
+
+const serviceTiers = {
+  "gpt-5-mini": { ...fast(1.8), flex: 0.5 },
+  "gpt-5-2": { ...fast(2), flex: 0.5 },
+  "gpt-5-3-codex": fast(2),
+  "gpt-5-4": { ...fast(2), flex: 0.5 },
+  "gpt-5-4-mini": { ...fast(2), flex: 0.5 },
+  "gpt-5-4-nano": { flex: 0.5 },
+  "gpt-5-5": { ...fast(2.5), flex: 0.5 },
+  "gpt-5-6-luna": { ...fast(2), flex: 0.5 },
+  "gpt-5-6-sol": { ...fast(2), flex: 0.5 },
+  "gpt-5-6-terra": { ...fast(2), flex: 0.5 },
+  "gpt-6-astra": { ...fast(2.5), flex: 0.5, ultrafast: 8 },
+  "gpt-6-1-sol": { ...fast(2.5), flex: 0.5, ultrafast: 8 },
+  "gpt-6-2-astra": { ...fast(2), ultrafast: 6 },
+  "gpt-6-2-sol": { ...fast(2), ultrafast: 6 },
+  "claude-opus-4-8": { fast: 2 },
+  "claude-opus-5": { fast: 2 },
+  "claude-opus-5-5": { fast: 2 },
+  "claude-fable-5-2": { fast: 2 }
+};
+
+const longContextServiceTiers = {
+  "gpt-5-4": { flex: 0.5 },
+  "gpt-5-5": { flex: 0.5 }
+};
+
 function longContextPricingFor(slug) {
   const price = longContextPrices[slug];
   if (!price) return null;
@@ -97,7 +125,7 @@ export function pricingFor(modelIds) {
   }));
 }
 
-export function installModelPricingMock(overrides = {}) {
+export function installModelPricingMock(planTierOverrides = {}) {
   modelPricingRequests.length = 0;
   configureModelPricingTransport(async (request) => {
     modelPricingRequests.push(request);
@@ -106,7 +134,7 @@ export function installModelPricingMock(overrides = {}) {
       currency: "USD",
       unit: "per_1M_tokens",
       models: request.slugs.flatMap((slug) => {
-        const price = overrides[slug] ?? prices[slug];
+        const price = prices[slug];
         if (!price) return [];
         const [input, input_cache_read, input_cache_w5m, input_cache_w1h, output] = price;
         const longContext = longContextPricingFor(slug);
@@ -117,6 +145,7 @@ export function installModelPricingMock(overrides = {}) {
           input_cache_read,
           input_cache_w5m,
           input_cache_w1h,
+          service_tiers: serviceTiers[slug] ?? {},
           long_context: longContext
             ? {
                 input_tokens_threshold: longContext.inputTokensThreshold,
@@ -124,11 +153,13 @@ export function installModelPricingMock(overrides = {}) {
                 output: longContext.output,
                 input_cache_read: longContext.inputCacheRead,
                 input_cache_w5m: longContext.inputCacheWrite5m,
-                input_cache_w1h: longContext.inputCacheWrite1h
+                input_cache_w1h: longContext.inputCacheWrite1h,
+                service_tiers: longContextServiceTiers[slug] ?? serviceTiers[slug] ?? {}
               }
             : null
         }];
-      })
+      }),
+      plan_tier_overrides: planTierOverrides
     };
   });
 }

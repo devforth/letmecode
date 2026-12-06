@@ -36,21 +36,12 @@ import {
 import {
   fetchModelPricing,
   modelCostCredits,
-  modelPricingSlug,
+  serviceTierPriceMultiplier,
   type ModelPricing
 } from "./pricing.js";
 
 const execFileAsync = promisify(execFile);
 const EMPTY_MODEL_PRICING: ReadonlyMap<string, ModelPricing> = new Map();
-const CLAUDE_SPEED_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
-  fast: {
-    "claude-fable-5-2": 2,
-    "claude-mythos-5-2": 2,
-    "claude-opus-5-5": 2,
-    "claude-opus-5": 2,
-    "claude-opus-4-8": 2
-  }
-};
 const CLAUDE_LIMIT_WINDOW_MINUTES: Record<string, number> = {
   session: 5 * 60,
   weekly_all: 7 * 24 * 60,
@@ -153,6 +144,7 @@ type ParsedUsageEvent = {
   timestampMs: number;
   modelId: string;
   usage: ClaudeUsage;
+  priceMultiplier: number | null;
   totals: UsageTotals;
 };
 
@@ -272,7 +264,8 @@ export class ClaudeUsageProvider extends UsageProviderBase {
     }
 
     for (const event of selectedEvents) {
-      event.totals = usageToTotals(event.modelId, event.usage, pricing);
+      event.priceMultiplier = speedPriceMultiplier(pricing.get(event.modelId), event);
+      event.totals = usageToTotals(event.modelId, event.usage, pricing, event.priceMultiplier);
       addModelUsage(byModel, event.modelId, event.totals);
       addDailyUsage(byDay, event.timestampMs, event.modelId, undefined, event.totals);
     }
@@ -439,13 +432,13 @@ function isInternalClaudeModel(modelId: string): boolean {
 function creditsFor(
   modelId: string,
   usage: ClaudeUsage,
-  pricing: ReadonlyMap<string, ModelPricing>
+  pricing: ReadonlyMap<string, ModelPricing>,
+  speedMultiplier: number | null
 ): number | undefined {
   // The US inference surcharge must match regardless of the casing the source
   // reports (e.g. "us", "US"), so compare case-insensitively.
   const inferenceMultiplier =
     usage.inferenceGeo.trim().toLowerCase() === "us" ? 1.1 : 1;
-  const speedMultiplier = claudeSpeedPriceMultiplier(modelId, usage.speed);
   const tokenCostCredits = modelCostCredits(pricing.get(modelId), {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
@@ -463,20 +456,31 @@ function creditsFor(
   );
 }
 
-function claudeSpeedPriceMultiplier(modelId: string, speed: string): number | null {
-  return speed === STANDARD_SERVICE_TIER ? 1 : CLAUDE_SPEED_PRICE_MULTIPLIERS[speed]?.[modelPricingSlug(modelId)] ?? null;
+function speedPriceMultiplier(pricing: ModelPricing | undefined, { usage, timestampMs }: ParsedUsageEvent): number | null {
+  return usage.speed === STANDARD_SERVICE_TIER
+    ? 1
+    : serviceTierPriceMultiplier(pricing, {
+        serviceTier: usage.speed,
+        eventTimeMs: timestampMs,
+        inputTokens:
+          usage.inputTokens +
+          usage.cacheReadInputTokens +
+          usage.cacheCreation5mInputTokens +
+          usage.cacheCreation1hInputTokens
+      });
 }
 
 function usageToTotals(
   modelId: string,
   usage: ClaudeUsage,
-  pricing: ReadonlyMap<string, ModelPricing> = EMPTY_MODEL_PRICING
+  pricing: ReadonlyMap<string, ModelPricing> = EMPTY_MODEL_PRICING,
+  speedMultiplier: number | null = null
 ): UsageTotals {
   const cacheWriteInputTokens =
     usage.cacheCreation5mInputTokens +
     usage.cacheCreation1hInputTokens;
 
-  const estimatedCredits = creditsFor(modelId, usage, pricing);
+  const estimatedCredits = creditsFor(modelId, usage, pricing, speedMultiplier);
   const rateKnown = estimatedCredits !== undefined || isInternalClaudeModel(modelId);
   return {
     inputTokens: usage.inputTokens,
@@ -699,6 +703,7 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
       timestampMs: eventTimeMs,
       modelId,
       usage: normalizedUsage,
+      priceMultiplier: null,
       totals: usageToTotals(modelId, normalizedUsage)
     });
   }
@@ -805,6 +810,7 @@ function mergeParsedUsageEvents(previous: ParsedUsageEvent, next: ParsedUsageEve
     timestampMs: Math.max(normalizeTimestamp(previous.timestampMs), normalizeTimestamp(next.timestampMs)),
     modelId,
     usage,
+    priceMultiplier: null,
     totals: usageToTotals(modelId, usage)
   };
 }
@@ -1080,7 +1086,7 @@ function toServiceTierUsage(event: ParsedUsageEvent): ServiceTierUsageRow {
   return {
     modelId: event.modelId,
     serviceTier: event.usage.speed,
-    priceMultiplier: claudeSpeedPriceMultiplier(event.modelId, event.usage.speed),
+    priceMultiplier: event.priceMultiplier,
     totals: event.totals
   };
 }
