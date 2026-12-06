@@ -94,7 +94,7 @@ export function aggregateCopilotUsage(
       outputTokens: output,
       cacheReadInputTokens: cacheRead,
       cacheWriteInputTokens: cacheWrite,
-      cacheWrite5mInputTokens: 0,
+      cacheWrite5mInputTokens: cacheWrite,
       cacheWrite1hInputTokens: 0,
       reasoningOutputTokens: reasoning,
       totalTokens: uncachedInput + cacheRead + cacheWrite + output,

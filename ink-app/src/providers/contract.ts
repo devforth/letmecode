@@ -57,6 +57,7 @@ export type LimitWindowRow = {
    * local token data could not be paired with a percentage interval.
    */
   measuredUsedPercent?: number | null;
+  usedExhausted?: boolean;
   pairedUsageStartUtcIso?: string;
   totals: UsageTotals;
   modelUsage: ServiceTierUsageRow[];

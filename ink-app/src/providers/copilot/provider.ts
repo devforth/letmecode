@@ -8,6 +8,7 @@ import {
   type ProviderStats,
   type ProviderStatsOptions
 } from "../contract.js";
+import { buildUserIdHash, normalizeAnalyticsAgentName } from "../analytics-identity.js";
 import {
   configureCopilotVsCodeLogging,
   getCopilotCliOtelEnv,
@@ -90,9 +91,10 @@ export class CopilotUsageProvider extends UsageProviderBase {
     const warnings: string[] = [];
 
     let quotaInfo: CopilotQuotaInfo | undefined;
+    let userId: string | undefined;
     if (quotaResult.status === "fulfilled") {
       warnings.push(...quotaResult.value.warnings);
-      quotaInfo = quotaResult.value.quotaInfo;
+      ({ quotaInfo, userId } = quotaResult.value);
     } else {
       warnings.push("Copilot plan and quota are unavailable.");
     }
@@ -119,6 +121,7 @@ export class CopilotUsageProvider extends UsageProviderBase {
     warnings.push(...windowWarnings);
 
     const { aggregated } = usage;
+    const agentName = normalizeAnalyticsAgentName(this.label);
     return {
       providerId: this.id,
       providerLabel: this.label,
@@ -136,7 +139,8 @@ export class CopilotUsageProvider extends UsageProviderBase {
       dayUsage: aggregated.dayUsage,
       primaryLimitWindows: windows.filter((w) => w.scope === "primary"),
       secondaryLimitWindows: windows.filter((w) => w.scope === "secondary"),
-      warnings: dedupeWarnings(warnings)
+      warnings: dedupeWarnings(warnings),
+      analytics: { agentName, userIdHash: buildUserIdHash([agentName, userId]) }
     };
   }
 
@@ -249,6 +253,7 @@ function buildLimitWindows(
     const endIso = billing ? billing.endIso : startIso;
     const windowMinutes = billing ? billing.windowMinutes : 0;
 
+    let measuredUsedPercent: number | null = null;
     let totals = createEmptyUsageTotals();
     let modelUsage: LimitWindowRow["modelUsage"] = [];
     let eventCount = 0;
@@ -258,6 +263,7 @@ function buildLimitWindows(
     // For the metered AI Credits bucket, join the official percentage with the
     // local OTEL token usage that falls inside this billing window.
     if (isAiCredits && billing) {
+      measuredUsedPercent = usedPercent;
       const windowEvents = filterCopilotUsageEvents(events, billing.startMs, billing.endMs);
       const windowUsage = aggregateCopilotUsage(windowEvents, pricing);
       totals = windowUsage.summaryTotals;
@@ -307,6 +313,7 @@ function buildLimitWindows(
       lastSeenUtcIso: lastSeenIso,
       minUsedPercent: usedPercent,
       maxUsedPercent: usedPercent,
+      measuredUsedPercent,
       totals,
       modelUsage,
       eventCount

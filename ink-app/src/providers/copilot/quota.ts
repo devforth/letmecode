@@ -32,6 +32,7 @@ export type CopilotQuotaInfo = {
 
 export type CopilotUserInfoResult = {
   quotaInfo?: CopilotQuotaInfo;
+  userId?: string;
   warnings: string[];
 };
 
@@ -44,6 +45,7 @@ export type GetCopilotUserInfoOptions = {
   env?: NodeJS.ProcessEnv;
   resolveToken?: (env: NodeJS.ProcessEnv) => Promise<string | null>;
   fetchUser?: (token: string) => Promise<CopilotUserApiResult>;
+  fetchGitHubUser?: (token: string) => Promise<CopilotUserApiResult>;
 };
 
 /**
@@ -58,6 +60,7 @@ export async function getCopilotUserInfo(
   const env = options?.env ?? process.env;
   const resolveToken = options?.resolveToken ?? resolveGitHubToken;
   const fetchUser = options?.fetchUser ?? getCopilotUser;
+  const fetchGitHubUser = options?.fetchGitHubUser ?? getGitHubUser;
 
   const token = await resolveToken(env);
   if (!token) {
@@ -69,11 +72,15 @@ export async function getCopilotUserInfo(
     };
   }
 
-  const result = await fetchUser(token);
+  const [result, gitHubUser] = await Promise.all([fetchUser(token), fetchGitHubUser(token)]);
   if (!result.ok) {
     return { warnings: [result.warning] };
   }
-  return { quotaInfo: parseCopilotQuota(result.data), warnings: [] };
+  return {
+    quotaInfo: parseCopilotQuota(result.data),
+    userId: gitHubUser.ok ? parseGitHubUserId(gitHubUser.data) : undefined,
+    warnings: []
+  };
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -108,26 +115,36 @@ function nonEmpty(value: string | undefined): string | null {
 // ────────────────────────────────────────────────────────────────────────────
 
 const COPILOT_USER_URL = "https://api.github.com/copilot_internal/user";
+const GITHUB_USER_URL = "https://api.github.com/user";
 const REQUEST_TIMEOUT_MS = 10_000;
+
+const GITHUB_HEADERS: Record<string, string> = {
+  Accept: "application/json",
+  "User-Agent": "GitHubCopilotChat/0.26.7"
+};
 
 // Header values mirror a real Copilot Chat client; the endpoint ignores requests
 // with implausible editor/plugin versions.
-const HEADERS: Record<string, string> = {
-  Accept: "application/json",
-  "User-Agent": "GitHubCopilotChat/0.26.7",
+const COPILOT_HEADERS: Record<string, string> = {
+  ...GITHUB_HEADERS,
   "Editor-Version": "vscode/1.96.2",
   "Editor-Plugin-Version": "copilot-chat/0.26.7",
   "X-GitHub-Api-Version": "2025-04-01"
 };
 
-async function getCopilotUser(token: string): Promise<CopilotUserApiResult> {
+function getCopilotUser(token: string): Promise<CopilotUserApiResult> {
+  return getGitHubJson(COPILOT_USER_URL, { ...COPILOT_HEADERS, Authorization: `token ${token}` });
+}
+
+function getGitHubUser(token: string): Promise<CopilotUserApiResult> {
+  return getGitHubJson(GITHUB_USER_URL, { ...GITHUB_HEADERS, Authorization: `token ${token}` });
+}
+
+async function getGitHubJson(url: string, headers: Record<string, string>): Promise<CopilotUserApiResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(COPILOT_USER_URL, {
-      headers: { ...HEADERS, Authorization: `token ${token}` },
-      signal: controller.signal
-    });
+    const response = await fetch(url, { headers, signal: controller.signal });
     if (!response.ok) {
       return { ok: false, warning: warningForStatus(response.status) };
     }
@@ -284,6 +301,11 @@ function parseFreeQuotas(root: Record<string, unknown>): CopilotQuota[] {
     quotas.push(quota);
   }
   return quotas;
+}
+
+function parseGitHubUserId(raw: unknown): string | undefined {
+  const id = asRecord(raw)?.id;
+  return typeof id === "number" ? String(id) : undefined;
 }
 
 function labelForKey(key: string): string {

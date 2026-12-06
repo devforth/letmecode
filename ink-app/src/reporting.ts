@@ -117,7 +117,7 @@ function buildAnonymousUsageReport(
     window_end_utc_iso: window.endTimeUtcIso,
     paired_from_utc_iso: window.pairedUsageStartUtcIso,
     used_percents: resolveReportedUsedPercents(window),
-    used_exhausted: window.maxUsedPercent >= 100,
+    used_exhausted: window.usedExhausted || window.maxUsedPercent >= 100,
     value_dollars: roundDollars(window.totals.estimatedCredits * CREDIT_TO_DOLLARS),
     usage_raw: buildUsageRaw(window.modelUsage),
     metadata: stats.analytics?.reportMetadata,

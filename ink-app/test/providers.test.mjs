@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { parse as parseJsonc } from "jsonc-parser";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
@@ -1920,6 +1921,97 @@ test("CopilotUsageProvider does not duplicate warnings", async () => {
       fetchUserInfo: copilotNoQuota
     }).getStats();
     assert.equal(stats.warnings.length, new Set(stats.warnings).size);
+  });
+});
+
+const copilotUserIdHash = createHash("md5").update("Copilot-583231").digest("hex");
+
+function copilotUserInfo(premiumUsedPercent, { tokenBasedBilling = true, userId = "583231" } = {}) {
+  return async () => ({
+    quotaInfo: {
+      plan: "individual",
+      tokenBasedBilling,
+      resetAt: "2026-07-01T00:00:00.000Z",
+      quotas: [
+        { id: "chat", label: "Chat", usedPercent: 40 },
+        { id: "premium_interactions", label: "Premium", usedPercent: premiumUsedPercent }
+      ]
+    },
+    userId,
+    warnings: []
+  });
+}
+
+function copilotOtelUsage(model) {
+  return JSON.stringify({
+    hrTime: [Math.floor(Date.UTC(2026, 5, 15) / 1000), 0],
+    attributes: {
+      "gen_ai.response.model": model,
+      "gen_ai.operation.name": "chat",
+      "gen_ai.usage.input_tokens": 100_000,
+      "gen_ai.usage.cache_read.input_tokens": 20_000,
+      "gen_ai.usage.cache_creation.input_tokens": 10_000,
+      "gen_ai.usage.output_tokens": 1_000
+    }
+  });
+}
+
+test("Copilot reports the AI Credits window under the GitHub user id hash", async () => {
+  await withTempRoot(async (root) => {
+    await writeCopilotOtel(root, [copilotOtelUsage("claude-sonnet-4-6")]);
+    const stats = await new CopilotUsageProvider({ root, env: {}, fetchUserInfo: copilotUserInfo(12.5) }).getStats();
+
+    assert.deepEqual(stats.analytics, { agentName: "Copilot", userIdHash: copilotUserIdHash });
+    assert.deepEqual(
+      (await buildAnonymousUsageReports([stats])).map(({ letmecode_version, ...report }) => report),
+      [
+        {
+          agent: "Copilot",
+          model_type: "AI Credits",
+          limit_class: "AI Credits",
+          userid_hash: copilotUserIdHash,
+          plan_id: "individual",
+          window_duration_seconds: 30 * 24 * 60 * 60,
+          window_start_utc_iso: "2026-06-01T00:00:00.000Z",
+          window_end_utc_iso: "2026-07-01T00:00:00.000Z",
+          paired_from_utc_iso: undefined,
+          used_percents: 12.5,
+          used_exhausted: false,
+          value_dollars: 0.2985,
+          usage_raw: {
+            "claude-sonnet-4-6": {
+              standard: {
+                price_multiplier: 1,
+                output: 1_000,
+                input_non_cache: 80_000,
+                input_cache_w5m: 10_000,
+                input_cache_w1h: 0,
+                input_cache_read: 20_000
+              }
+            }
+          },
+          metadata: undefined
+        }
+      ]
+    );
+  });
+});
+
+test("Copilot does not report premium requests, unpriced or small AI Credits windows, or an unknown user", async () => {
+  await withTempRoot(async (root) => {
+    const reportedLimits = async (fetchUserInfo) =>
+      selectReportedWindows(await new CopilotUsageProvider({ root, env: {}, fetchUserInfo }).getStats()).map(
+        (window) => window.limitId
+      );
+
+    await writeCopilotOtel(root, [copilotOtelUsage("claude-sonnet-4-6")]);
+    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5)), ["premium_interactions"]);
+    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5, { tokenBasedBilling: false })), []);
+    assert.deepEqual(await reportedLimits(copilotUserInfo(3)), []);
+    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5, { userId: null })), []);
+
+    await writeCopilotOtel(root, [copilotOtelUsage("claude-sonnet-4-6"), copilotOtelUsage("unpriced-model")]);
+    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5)), []);
   });
 });
 
@@ -5317,13 +5409,54 @@ function grokTurn(turnNumber, endedAt, usage) {
   };
 }
 
-async function writeGrokSession(home, sessionId, turns) {
+const grokStandardTurnModel = {
+  modelId: "grok-4.7",
+  parameters: [
+    { id: "context", value: "256k" },
+    { id: "reasoning_effort", value: "medium" },
+    { id: "fast", value: "false" }
+  ]
+};
+
+async function writeGrokSession(home, sessionId, turns, turnModel = grokStandardTurnModel) {
   const target = path.join(home, ".grok", "agent-host", "sessions", sessionId);
   await fs.mkdir(target, { recursive: true });
   await fs.writeFile(path.join(target, "meta.json"), JSON.stringify({ schemaVersion: 1, sessionId }), "utf8");
+  const database = new DatabaseSync(path.join(target, "session.sqlite"));
+  database.exec("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)");
+  if (turnModel) {
+    database.prepare("INSERT INTO ItemTable VALUES (?, ?)").run("agentHost:turnModel", JSON.stringify(turnModel));
+  }
+  database.close();
   if (turns) {
     await fs.writeFile(path.join(target, "usage.json"), JSON.stringify({ sessionId, updatedAt: turns.at(-1).endedAt, turns }), "utf8");
   }
+}
+
+const grokUsageLimitError = "ActionRequiredError: You've hit your usage limit Get Cursor Pro for more Agent usage, unlimited Tab, and more.";
+
+async function writeGrokTurnFailure(home, turnId, failedAt, error) {
+  const daemonLogs = path.join(home, ".grok", "agent-host", "daemon-logs");
+  const logs = path.join(home, ".grok", "logs");
+  await fs.mkdir(daemonLogs, { recursive: true });
+  await fs.mkdir(logs, { recursive: true });
+  await fs.appendFile(
+    path.join(daemonLogs, "daemon-86549-7ad4276b0dc0700f.log"),
+    `error agent-host:turn: Agent host turn failed {"sessionId":"session","turnId":"${turnId}"} error=${error}\n    at classifyConnectError (xai-grok-agent-host.cjs:1:1)\n`
+  );
+  await fs.appendFile(
+    path.join(logs, "unified.jsonl"),
+    `${JSON.stringify({
+      ts: failedAt,
+      src: "grok-pager",
+      pid: 86549,
+      ver: "2.0.13",
+      lvl: "error",
+      sid: "session",
+      msg: "agent-host live turn failed",
+      ctx: { target: "xai_grok_pager::acp::agent_host::journal::turn_log", turn_id: turnId, prompt_id: 'Some("prompt")', outcome: "Failed" }
+    })}\n`
+  );
 }
 
 async function writeGrokAuth(home, userId) {
@@ -5335,19 +5468,34 @@ async function writeGrokAuth(home, userId) {
   );
 }
 
-function grokUsageOutput(usedPercent, period = null) {
+function grokUsageOutput(usedPercent, plan = {}) {
   return async () =>
-    JSON.stringify({ status: "ok", plan: "Free", period, usedPercent, resetsAt: grokResetsAt, payAsYouGo: { mode: "disabled" }, partialFailure: null });
+    JSON.stringify({
+      status: "ok",
+      plan: "Free",
+      period: null,
+      usedPercent,
+      resetsAt: grokResetsAt,
+      payAsYouGo: { mode: "disabled" },
+      partialFailure: null,
+      ...plan
+    });
 }
+
+const grokPremium = { plan: "Premium", period: "weekly", resetsAt: "2026-12-13T21:22:01Z", payAsYouGo: { mode: "unlimited", usedCents: 0 } };
 
 function grokUserIdHash(userId) {
   return createHash("md5").update(`GrokBuild(Cursor)-${userId}`).digest("hex");
 }
 
-async function sampleGrokBuild(root, usedPercent, now) {
+async function readGrokSamples(root) {
+  return JSON.parse(await fs.readFile(path.join(root, ".letmecode", "grok-build-limit-samples.json"), "utf8"));
+}
+
+async function sampleGrokBuild(root, usedPercent, now, plan) {
   const stats = await new GrokBuildUsageProvider({
     root,
-    readUsageCommandOutput: grokUsageOutput(usedPercent),
+    readUsageCommandOutput: grokUsageOutput(usedPercent, plan),
     now: () => new Date(now)
   }).getStats();
   await stats.saveLimitBaselines(selectReportedWindows(stats));
@@ -5395,7 +5543,11 @@ test("GrokBuildUsageProvider counts usage.json turns from the WSL and Windows ho
     assert.deepEqual(stats.dayUsage.map((day) => [day.dayKey, day.totals.eventCount]), [["2026-12-06", 3], ["2026-12-05", 1]]);
     assert.deepEqual(stats.warnings, []);
     assert.equal(stats.limitsFailed, false);
-    assert.deepEqual(stats.analytics, { agentName: "GrokBuild(Cursor)", userIdHash: grokUserIdHash("user-1") });
+    assert.deepEqual(stats.analytics, {
+      agentName: "GrokBuild(Cursor)",
+      userIdHash: grokUserIdHash("user-1"),
+      reportMetadata: { limits: [{ kind: "monthly", percent: 12, resets_at: "2026-12-15T09:41:00Z" }] }
+    });
     assert.deepEqual(modelPricingRequests.find((request) => request.slugs.includes("grok-4-7")), {
       slugs: ["grok-4-7"],
       available_in: { main: ["grok_build"], other: [] }
@@ -5443,7 +5595,7 @@ test("GrokBuildUsageProvider pairs the next usage sample with the tokens since t
     assert.deepEqual([window.minUsedPercent, window.maxUsedPercent, window.measuredUsedPercent], [12, 15.5, 3.5]);
     assert.equal(window.pairedUsageStartUtcIso, "2026-12-06T14:05:00Z");
     assert.deepEqual([window.eventCount, window.totals.inputTokens, window.totals.cacheReadInputTokens], [1, 10_000, 30_000]);
-    assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, ".letmecode", "grok-build-limit-samples.json"), "utf8")), [
+    assert.deepEqual(await readGrokSamples(root), [
       { planId: "Free", limitId: "monthly", resetsAt: "2026-12-15T09:41:00Z", sampledAt: "2026-12-06T14:15:00Z", percent: 15.5 }
     ]);
 
@@ -5555,12 +5707,205 @@ test("GrokBuildUsageProvider reports no window for a plan period it does not kno
     await writeGrokAuth(root, "user-1");
     await writeGrokSession(root, "session", [grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))]);
 
-    const stats = await new GrokBuildUsageProvider({ root, readUsageCommandOutput: grokUsageOutput(12, "weekly") }).getStats();
+    const stats = await new GrokBuildUsageProvider({ root, readUsageCommandOutput: grokUsageOutput(12, { period: "daily" }) }).getStats();
 
     assert.deepEqual(stats.primaryLimitWindows, []);
     assert.equal(stats.limitsFailed, true);
     assert.deepEqual(stats.warnings, [
-      'Grok Build plan limits are unavailable: unsupported grok usage status ok with period "weekly".'
+      'Grok Build plan limits are unavailable: unsupported grok usage status ok with period "daily".'
     ]);
   });
+});
+
+test("GrokBuildUsageProvider never pairs across the Free to Premium change and pairs weekly Premium samples after it", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const turns = [grokTurn(1, "2026-12-06T19:40:12.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "session", turns);
+    await sampleGrokBuild(root, 55, "2026-12-06T19:42:45.000Z");
+
+    turns.push(grokTurn(2, "2026-12-06T21:25:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)));
+    await writeGrokSession(root, "session", turns);
+    const upgraded = await sampleGrokBuild(root, 2, "2026-12-06T21:30:00.000Z", grokPremium);
+
+    const [first] = upgraded.primaryLimitWindows;
+    assert.deepEqual(
+      [first.planType, first.limitId, first.windowMinutes, first.startTimeUtcIso, first.endTimeUtcIso],
+      ["Premium", "weekly", 7 * 24 * 60, "2026-12-06T21:22:00Z", "2026-12-13T21:22:00Z"]
+    );
+    assert.deepEqual([first.minUsedPercent, first.maxUsedPercent, first.measuredUsedPercent, first.eventCount], [2, 2, null, 0]);
+    assert.deepEqual(selectReportedWindows(upgraded), []);
+    assert.deepEqual(await readGrokSamples(root), [
+      { planId: "Premium", limitId: "weekly", resetsAt: "2026-12-13T21:22:00Z", sampledAt: "2026-12-06T21:30:00Z", percent: 2, payAsYouGoCents: 0 }
+    ]);
+
+    turns.push(grokTurn(3, "2026-12-06T22:00:00.000000000+00:00", grokModelUsage(40_000, 30_000, 500, 2)));
+    await writeGrokSession(root, "session", turns);
+    const paired = await sampleGrokBuild(root, 5, "2026-12-06T22:30:00.000Z", grokPremium);
+
+    const [window] = paired.primaryLimitWindows;
+    assert.deepEqual([window.pairedUsageStartUtcIso, window.measuredUsedPercent, window.eventCount], ["2026-12-06T21:30:00Z", 3, 1]);
+    const [report] = await buildAnonymousUsageReports([paired]);
+    assert.deepEqual(
+      [report.plan_id, report.model_type, report.window_duration_seconds, report.window_start_utc_iso, report.used_percents, report.used_exhausted],
+      ["Premium", "weekly", 7 * 24 * 60 * 60, "2026-12-06T21:22:00Z", 3, false]
+    );
+  });
+});
+
+test("GrokBuildUsageProvider does not pair Premium samples across pay-as-you-go spend", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const spent = { ...grokPremium, payAsYouGo: { mode: "unlimited", usedCents: 150 } };
+    const turns = [grokTurn(1, "2026-12-06T22:00:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "session", turns);
+    const first = await sampleGrokBuild(root, 10, "2026-12-06T22:30:00.000Z", grokPremium);
+    assert.deepEqual([first.primaryLimitWindows[0].eventCount, selectReportedWindows(first)], [0, []]);
+
+    turns.push(grokTurn(2, "2026-12-06T23:00:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)));
+    await writeGrokSession(root, "session", turns);
+    const billed = await sampleGrokBuild(root, 12, "2026-12-06T23:30:00.000Z", spent);
+    assert.deepEqual([billed.primaryLimitWindows[0].eventCount, selectReportedWindows(billed)], [0, []]);
+
+    turns.push(grokTurn(3, "2026-12-07T00:00:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)));
+    await writeGrokSession(root, "session", turns);
+    const [window] = (await sampleGrokBuild(root, 14, "2026-12-07T00:30:00.000Z", spent)).primaryLimitWindows;
+    assert.deepEqual([window.pairedUsageStartUtcIso, window.measuredUsedPercent, window.eventCount], ["2026-12-06T23:30:00Z", 2, 1]);
+  });
+});
+
+test("GrokBuildUsageProvider starts over when a sample from another plan or an earlier reset time overlaps the window", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const turns = [grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "session", turns);
+    await sampleGrokBuild(root, 40, "2026-12-06T14:05:00.000Z");
+
+    turns.push(grokTurn(2, "2026-12-06T14:10:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)));
+    await writeGrokSession(root, "session", turns);
+    const [otherPlan] = (await sampleGrokBuild(root, 20, "2026-12-06T14:15:00.000Z", { plan: "SuperGrok", resetsAt: "2026-12-20T00:00:00Z" }))
+      .primaryLimitWindows;
+    assert.deepEqual([otherPlan.pairedUsageStartUtcIso, otherPlan.eventCount], ["2026-12-06T14:15:00Z", 0]);
+
+    turns.push(grokTurn(3, "2026-12-06T14:20:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)));
+    await writeGrokSession(root, "session", turns);
+    const [earlyReset] = (await sampleGrokBuild(root, 5, "2026-12-06T14:25:00.000Z", { plan: "SuperGrok", resetsAt: "2027-01-06T12:00:00Z" }))
+      .primaryLimitWindows;
+    assert.deepEqual([earlyReset.startTimeUtcIso, earlyReset.pairedUsageStartUtcIso, earlyReset.eventCount], ["2026-12-06T12:00:00Z", "2026-12-06T14:25:00Z", 0]);
+  });
+});
+
+test("GrokBuildUsageProvider pairs the first sample after a regular reset from the new window start", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const turns = [grokTurn(1, "2026-12-14T10:00:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "session", turns);
+    await sampleGrokBuild(root, 40, "2026-12-14T11:00:00.000Z");
+
+    turns.push(grokTurn(2, "2026-12-16T09:00:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)));
+    await writeGrokSession(root, "session", turns);
+    const stats = await sampleGrokBuild(root, 6, "2026-12-16T10:00:00.000Z", { resetsAt: "2027-01-15T09:41:14Z" });
+
+    const [window] = stats.primaryLimitWindows;
+    assert.deepEqual(
+      [window.startTimeUtcIso, window.pairedUsageStartUtcIso, window.measuredUsedPercent, window.eventCount],
+      ["2026-12-15T09:41:00Z", undefined, 6, 1]
+    );
+    assert.equal(selectReportedWindows(stats).length, 1);
+  });
+});
+
+test("GrokBuildUsageProvider prices Fast sessions at the fast tier, long context included, and subagent usage at standard", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    await writeGrokSession(
+      root,
+      "fast",
+      [
+        grokTurn(1, "2026-12-06T14:01:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)),
+        grokTurn(2, "2026-12-06T14:02:00.000000000+00:00", grokModelUsage(250_000, 200_000, 1_000)),
+        { ...grokTurn(2, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100)), turnId: "usage:child:11:0:1796566227241" }
+      ],
+      { modelId: "grok-4.7", parameters: [{ id: "fast", value: "true" }] }
+    );
+    await writeGrokSession(root, "speed", [grokTurn(1, "2026-12-06T14:04:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))], {
+      modelId: "grok-4.7",
+      parameters: [{ id: "speed", value: "fast" }]
+    });
+    await writeGrokSession(root, "no-turn-model", [grokTurn(1, "2026-12-06T14:05:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))], null);
+
+    const stats = await sampleGrokBuild(root, 20, "2026-12-06T14:20:00.000Z");
+
+    const fastCredits = 2.31 * 2 + 41.2 * 1.5 + 2.31 * 2;
+    const [window] = stats.primaryLimitWindows;
+    assert.deepEqual(
+      window.modelUsage.map((row) => [row.modelId, row.serviceTier, row.priceMultiplier.toFixed(6), row.totals.estimatedCredits.toFixed(6)]),
+      [
+        ["grok-4.7", "fast", (fastCredits / (2.31 + 41.2 + 2.31)).toFixed(6), fastCredits.toFixed(6)],
+        ["grok-4.7", "standard", "1.000000", (2.31 * 2).toFixed(6)]
+      ]
+    );
+    assert.deepEqual(stats.modelUsage.map((row) => row.modelId), ["grok-4.7"]);
+    assert.deepEqual([stats.warnings, stats.limitsFailed], [[], false]);
+    const [report] = await buildAnonymousUsageReports([stats]);
+    assert.deepEqual(Object.keys(report.usage_raw["grok-4.7"]), ["fast", "standard"]);
+  });
+});
+
+test("GrokBuildUsageProvider leaves Fast usage of a model without a fast multiplier unpriced and its window unreported", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const usage = grokModelUsage(15_000, 5_000, 100);
+    await writeGrokSession(root, "fast", [{ ...grokTurn(1, "2026-12-06T14:01:00.000000000+00:00", usage), modelUsage: { "grok-4.5": usage } }], {
+      modelId: "grok-4.5",
+      parameters: [{ id: "fast", value: "true" }]
+    });
+
+    const stats = await sampleGrokBuild(root, 20, "2026-12-06T14:20:00.000Z");
+
+    assert.deepEqual(selectReportedWindows(stats), []);
+    assert.equal(stats.limitsFailed, true);
+    assert.deepEqual(stats.warnings, [
+      "No complete API-equivalent pricing returned for: grok-4.5.",
+      "No official price multiplier for: grok-4.5 fast. Limit windows with this usage are not reported."
+    ]);
+  });
+});
+
+async function grokRefusalReport({
+  baselinePercent = 23.5,
+  lastTurnEndedAt = "2026-12-06T19:40:12.968713920+00:00",
+  refusedAt = "2026-12-06T19:41:39.735Z",
+  error = grokUsageLimitError
+}) {
+  let report;
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const turns = [grokTurn(1, "2026-12-06T19:00:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "session", turns);
+    if (baselinePercent !== null) {
+      await sampleGrokBuild(root, baselinePercent, "2026-12-06T19:22:10.000Z");
+    }
+    turns.push(grokTurn(2, lastTurnEndedAt, grokModelUsage(154_133, 94_208, 1_962, 3)));
+    await writeGrokSession(root, "session", turns);
+    await writeGrokTurnFailure(root, "df3948c6-6079-4776-b23a-c620c7dac09a", refusedAt, error);
+    [report] = await buildAnonymousUsageReports([await sampleGrokBuild(root, 55, "2026-12-06T19:42:45.000Z")]);
+  });
+  return report;
+}
+
+test("GrokBuildUsageProvider reports a pair that ends in a usage-limit refusal as exhausted, with the percent it stopped at", async () => {
+  const report = await grokRefusalReport({});
+
+  assert.deepEqual(
+    [report.paired_from_utc_iso, report.used_percents, report.used_exhausted, report.metadata],
+    ["2026-12-06T19:22:10Z", 31.5, true, { limits: [{ kind: "monthly", percent: 55, resets_at: "2026-12-15T09:41:00Z" }] }]
+  );
+});
+
+test("GrokBuildUsageProvider counts only a usage-limit refusal inside a paired window with no usage after it", async () => {
+  assert.equal((await grokRefusalReport({ error: "ActionRequiredError: You've hit the rate limit. Try again later." })).used_exhausted, false);
+  assert.equal((await grokRefusalReport({ refusedAt: "2026-12-06T19:20:00.000Z" })).used_exhausted, false);
+  assert.equal((await grokRefusalReport({ lastTurnEndedAt: "2026-12-06T19:42:00.000000000+00:00" })).used_exhausted, false);
+  assert.equal((await grokRefusalReport({ baselinePercent: null })).used_exhausted, false);
 });

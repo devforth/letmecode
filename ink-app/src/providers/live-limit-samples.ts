@@ -7,6 +7,7 @@ export type LimitSample = {
   resetsAt: string;
   sampledAt: string;
   percent: number;
+  payAsYouGoCents?: number;
 };
 
 function limitSamplesPath(root: string, providerId: string): string {

@@ -85,12 +85,15 @@ const serviceTiers = {
   "claude-opus-4-8": { fast: 2 },
   "claude-opus-5": { fast: 2 },
   "claude-opus-5-5": { fast: 2 },
-  "claude-fable-5-2": { fast: 2 }
+  "claude-fable-5-2": { fast: 2 },
+  "grok-4-6": { fast: 2 },
+  "grok-4-7": { fast: 2 }
 };
 
 const longContextServiceTiers = {
   "gpt-5-4": { flex: 0.5 },
-  "gpt-5-5": { flex: 0.5 }
+  "gpt-5-5": { flex: 0.5 },
+  "grok-4-7": { fast: 1.5 }
 };
 
 function longContextPricingFor(slug) {

@@ -748,23 +748,40 @@ test("user-info reports a controlled warning when no token is found", async () =
   assert.equal(warning.includes("gh auth login"), true);
 });
 
-test("user-info parses quota from an injected fetch and never leaks the token", async () => {
+test("user-info parses quota and the GitHub user id from injected fetches and never leaks the token", async () => {
   const result = await getCopilotUserInfo({
     resolveToken: async () => "secret-token",
     fetchUser: async (token) => {
       assert.equal(token, "secret-token");
       return { ok: true, data: { copilot_plan: "copilot_pro", quota_snapshots: { chat: { percent_remaining: 70 } } } };
+    },
+    fetchGitHubUser: async (token) => {
+      assert.equal(token, "secret-token");
+      return { ok: true, data: { login: "octocat", id: 583231 } };
     }
   });
   assert.equal(result.quotaInfo.plan, "copilot_pro");
   assert.equal(result.quotaInfo.quotas[0].usedPercent, 30);
+  assert.equal(result.userId, "583231");
   assert.equal(JSON.stringify(result).includes("secret-token"), false);
+});
+
+test("user-info keeps the quota without a user id when the GitHub user lookup fails", async () => {
+  const result = await getCopilotUserInfo({
+    resolveToken: async () => "t",
+    fetchUser: async () => ({ ok: true, data: { copilot_plan: "copilot_pro", quota_snapshots: { chat: { percent_remaining: 70 } } } }),
+    fetchGitHubUser: async () => ({ ok: false, warning: "Copilot quota API returned 403; the token may lack Copilot access." })
+  });
+  assert.equal(result.quotaInfo.plan, "copilot_pro");
+  assert.equal(result.userId, undefined);
+  assert.deepEqual(result.warnings, []);
 });
 
 test("user-info surfaces a transport failure as a warning", async () => {
   const result = await getCopilotUserInfo({
     resolveToken: async () => "t",
-    fetchUser: async () => ({ ok: false, warning: "Copilot quota API returned 401; run `gh auth login` again." })
+    fetchUser: async () => ({ ok: false, warning: "Copilot quota API returned 401; run `gh auth login` again." }),
+    fetchGitHubUser: async () => ({ ok: false, warning: "Copilot quota API returned 401; run `gh auth login` again." })
   });
   assert.equal(result.quotaInfo, undefined);
   assert.equal(result.warnings.some((w) => w.includes("401")), true);

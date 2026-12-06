@@ -1,10 +1,12 @@
 import os from "node:os";
 import path from "node:path";
 import {
+  STANDARD_SERVICE_TIER,
   UsageProviderBase,
   standardServiceTierUsage,
   sumServiceTierUsage,
   sumUsageTotals,
+  unpricedServiceTierWarning,
   type ProviderStats,
   type ProviderStatsOptions,
   type ServiceTierUsageRow,
@@ -21,11 +23,13 @@ import {
   type LiveLimitWindow
 } from "../live-limit-windows.js";
 import { readLocalHomes, type ReadWindowsHome } from "../local-homes.js";
-import { fetchModelPricing, modelCostCredits, type ModelPricing } from "../pricing.js";
-import { parseGrokPlanUsage, readGrokUserId, runGrokUsageCommand } from "./account.js";
-import { grokTurnUsages, readGrokUsageFiles, type GrokModelUsage } from "./usage-files.js";
+import { fetchModelPricing, modelCostCredits, serviceTierPriceMultiplier, type ModelPricing } from "../pricing.js";
+import { GROK_WEEKLY_PERIOD, parseGrokPlanUsage, readGrokUserId, runGrokUsageCommand } from "./account.js";
+import { grokTurnUsages, readGrokUsageFiles, type GrokModelUsage, type GrokTurnUsage } from "./usage-files.js";
+import { readUsageLimitRefusalsMs } from "./usage-limit-refusals.js";
 
-const GROK_LIMIT_ID = "monthly";
+const GROK_MONTHLY_LIMIT_ID = "monthly";
+const GROK_WEEK_MINUTES = 7 * 24 * 60;
 
 export type GrokBuildUsageProviderOptions = {
   root?: string;
@@ -37,6 +41,8 @@ export type GrokBuildUsageProviderOptions = {
 type GrokUsageEvent = {
   timestampMs: number;
   modelId: string;
+  serviceTier: string;
+  priceMultiplier: number | null;
   totals: UsageTotals;
 };
 
@@ -69,12 +75,8 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
       warnings.push("Model pricing API is unavailable.");
     }
 
-    const events = turnUsages.map<GrokUsageEvent>(({ timestampMs, modelId, usage }) => ({
-      timestampMs,
-      modelId,
-      totals: toUsageTotals(usage, pricing.get(modelId))
-    }));
-    const modelUsage = sumServiceTierUsage(events.map(toServiceTierUsage));
+    const events = turnUsages.map((turn) => toUsageEvent(turn, pricing.get(turn.modelId)));
+    const modelUsage = sumServiceTierUsage(events.map(({ modelId, totals }) => standardServiceTierUsage({ modelId, totals })));
     const byDay = createDailyUsageAggregates();
     for (const event of events) {
       addDailyUsage(byDay, event.timestampMs, event.modelId, undefined, event.totals);
@@ -95,12 +97,16 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
     let limitsFailed = false;
     const live =
       files.length > 0 && userId
-        ? await this.readLiveLimit(events, now).catch((error: unknown) => {
+        ? await this.readLiveLimit(events, grokRoots, now).catch((error: unknown) => {
             warnings.push(`Grok Build plan limits are unavailable: ${error instanceof Error ? error.message : String(error)}.`);
             limitsFailed = true;
             return undefined;
           })
         : undefined;
+    const unpricedServiceTiers = unpricedServiceTierWarning(live ? [live.window] : []);
+    if (unpricedServiceTiers) {
+      warnings.push(unpricedServiceTiers);
+    }
     const agentName = normalizeAnalyticsAgentName(this.label);
 
     return {
@@ -121,32 +127,52 @@ export class GrokBuildUsageProvider extends UsageProviderBase {
       primaryLimitWindows: live ? [live.window] : [],
       secondaryLimitWindows: [],
       warnings,
-      limitsFailed,
+      limitsFailed: limitsFailed || unpricedServiceTiers !== undefined,
       saveLimitBaselines: live ? saveLiveLimitBaselines(this.root, this.id, [live]) : undefined,
       analytics: {
         agentName,
-        userIdHash: buildUserIdHash([agentName, userId])
+        userIdHash: buildUserIdHash([agentName, userId]),
+        reportMetadata: live && {
+          limits: [{ kind: live.sample.limitId, percent: live.sample.percent, resets_at: live.sample.resetsAt }]
+        }
       }
     };
   }
 
-  private async readLiveLimit(events: GrokUsageEvent[], now: Date): Promise<LiveLimitWindow> {
+  private async readLiveLimit(events: GrokUsageEvent[], grokRoots: string[], now: Date): Promise<LiveLimitWindow> {
     const usage = parseGrokPlanUsage(await this.readUsageCommandOutput());
-    const sample = createLimitSample(usage.plan, GROK_LIMIT_ID, usage.resetsAt, now, usage.usedPercent);
+    const weekly = usage.period === GROK_WEEKLY_PERIOD;
+    const sample = createLimitSample(
+      usage.plan,
+      weekly ? GROK_WEEKLY_PERIOD : GROK_MONTHLY_LIMIT_ID,
+      usage.resetsAt,
+      now,
+      usage.usedPercent,
+      usage.payAsYouGo.usedCents
+    );
     const resetsAt = new Date(sample.resetsAt);
     return buildLiveLimitWindow({
       previousSamples: await readLimitSamples(this.root, this.id),
       sample,
       scope: "primary",
       modelType: undefined,
-      windowMinutes: (resetsAt.getTime() - subtractOneUtcCalendarMonth(resetsAt).getTime()) / 60_000,
+      windowMinutes: weekly ? GROK_WEEK_MINUTES : (resetsAt.getTime() - subtractOneUtcCalendarMonth(resetsAt).getTime()) / 60_000,
       events,
+      usageLimitRefusalsMs: (await Promise.all(grokRoots.map(readUsageLimitRefusalsMs))).flat(),
       toServiceTierUsage
     });
   }
 }
 
-function toUsageTotals(usage: GrokModelUsage, pricing: ModelPricing | undefined): UsageTotals {
+function toUsageEvent({ timestampMs, modelId, serviceTier, usage }: GrokTurnUsage, pricing: ModelPricing | undefined): GrokUsageEvent {
+  const priceMultiplier =
+    serviceTier === STANDARD_SERVICE_TIER
+      ? 1
+      : serviceTierPriceMultiplier(pricing, { serviceTier, eventTimeMs: timestampMs, inputTokens: usage.inputTokens / usage.modelCalls });
+  return { timestampMs, modelId, serviceTier, priceMultiplier, totals: toUsageTotals(usage, pricing, priceMultiplier) };
+}
+
+function toUsageTotals(usage: GrokModelUsage, pricing: ModelPricing | undefined, priceMultiplier: number | null): UsageTotals {
   const inputTokens = usage.inputTokens - usage.cachedReadTokens - usage.cacheCreationTokens;
   const callCredits = modelCostCredits(pricing, {
     inputTokens: inputTokens / usage.modelCalls,
@@ -155,6 +181,7 @@ function toUsageTotals(usage: GrokModelUsage, pricing: ModelPricing | undefined)
     cacheWrite5mInputTokens: usage.cacheCreationTokens / usage.modelCalls,
     cacheWrite1hInputTokens: 0
   });
+  const credits = callCredits === undefined || priceMultiplier === null ? undefined : callCredits * priceMultiplier * usage.modelCalls;
 
   return {
     inputTokens,
@@ -165,12 +192,12 @@ function toUsageTotals(usage: GrokModelUsage, pricing: ModelPricing | undefined)
     cacheWrite1hInputTokens: 0,
     reasoningOutputTokens: usage.reasoningTokens,
     totalTokens: usage.totalTokens,
-    estimatedCredits: (callCredits ?? 0) * usage.modelCalls,
+    estimatedCredits: credits ?? 0,
     eventCount: 1,
-    estimatedCreditsStatus: callCredits === undefined ? "unavailable" : "known"
+    estimatedCreditsStatus: credits === undefined ? "unavailable" : "known"
   };
 }
 
-function toServiceTierUsage({ modelId, totals }: GrokUsageEvent): ServiceTierUsageRow {
-  return standardServiceTierUsage({ modelId, totals });
+function toServiceTierUsage({ modelId, serviceTier, priceMultiplier, totals }: GrokUsageEvent): ServiceTierUsageRow {
+  return { modelId, serviceTier, priceMultiplier, totals };
 }
