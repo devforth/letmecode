@@ -16,7 +16,8 @@ export type ModelPricingSource =
   | "codex"
   | "claude_code"
   | "github_copilot"
-  | "antigravity";
+  | "antigravity"
+  | "grok_build";
 
 type ModelPricingRates = {
   input: number;

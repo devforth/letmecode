@@ -3,6 +3,7 @@ import { CodexUsageProvider } from "./codex.js";
 import { CopilotUsageProvider } from "./copilot.js";
 import { AntigravityUsageProvider } from "./antigravity.js";
 import type { UsageProviderBase } from "./contract.js";
+import { GrokBuildUsageProvider } from "./grok-build/provider.js";
 import { readWslWindowsHome } from "./local-homes.js";
 
 export function createProviders(): UsageProviderBase[] {
@@ -10,7 +11,8 @@ export function createProviders(): UsageProviderBase[] {
     new CodexUsageProvider({ readWindowsHome: readWslWindowsHome }),
     new ClaudeUsageProvider({ readWindowsHome: readWslWindowsHome }),
     new CopilotUsageProvider(),
-    new AntigravityUsageProvider()
+    new AntigravityUsageProvider(),
+    new GrokBuildUsageProvider({ readWindowsHome: readWslWindowsHome })
   ];
 }
 

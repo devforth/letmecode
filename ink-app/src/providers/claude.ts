@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,10 +8,8 @@ import {
   addUsageTotals,
   createEmptyUsageTotals,
   STANDARD_SERVICE_TIER,
-  sumServiceTierUsage,
   sumUsageTotals,
   unpricedServiceTierWarning,
-  type LimitWindowRow,
   type ModelUsageRow,
   type ProviderStatsOptions,
   type ProviderStats,
@@ -23,11 +20,14 @@ import {
 import { asRecord, numberOrZero } from "./limits.js";
 import { readJsonlLines } from "./jsonl-lines.js";
 import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
+import { buildUserIdHash, normalizeAnalyticsAgentName } from "./analytics-identity.js";
+import { readLimitSamples, type LimitSample } from "./live-limit-samples.js";
 import {
-  readClaudeLimitSamples,
-  writeClaudeLimitSamples,
-  type ClaudeLimitSample
-} from "./claude-limit-samples.js";
+  buildLiveLimitWindow,
+  createLimitSample,
+  saveLiveLimitBaselines,
+  type LiveLimitWindow
+} from "./live-limit-windows.js";
 import {
   addDailyUsage,
   buildDailyUsageRows,
@@ -51,7 +51,6 @@ const CLAUDE_SPEED_PRICE_MULTIPLIERS: Record<string, Record<string, number>> = {
     "claude-opus-4-8": 2
   }
 };
-const CLAUDE_PERCENT_PRECISION_SCALE = 10;
 const CLAUDE_LIMIT_WINDOW_MINUTES: Record<string, number> = {
   session: 5 * 60,
   weekly_all: 7 * 24 * 60,
@@ -143,12 +142,6 @@ type ClaudeRateLimits = {
 type ClaudeUsageControlResponse = {
   type: string;
   response: { error?: string; response?: { rate_limits: ClaudeRateLimits | null } };
-};
-
-type ClaudeLimitWindow = {
-  window: LimitWindowRow;
-  baseline: ClaudeLimitSample | undefined;
-  sample: ClaudeLimitSample;
 };
 
 type ParsedUsageEvent = {
@@ -377,13 +370,7 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       secondaryLimitWindows,
       warnings,
       limitsFailed: limitsFailed || unpricedSpeeds !== undefined,
-      saveLimitBaselines: live
-        ? (reportedWindows) =>
-            writeClaudeLimitSamples(
-              this.root,
-              live.windows.flatMap((entry) => nextLimitBaseline(entry, reportedWindows.includes(entry.window)) ?? [])
-            )
-        : undefined,
+      saveLimitBaselines: live ? saveLiveLimitBaselines(this.root, this.id, live.windows) : undefined,
       analytics: {
         agentName,
         userIdHash: account
@@ -402,7 +389,7 @@ export class ClaudeUsageProvider extends UsageProviderBase {
     selectedEvents: ParsedUsageEvent[];
     now: Date;
     traceLogger?: ProviderTraceLogger;
-  }): Promise<{ windows: ClaudeLimitWindow[]; metadata: Record<string, unknown> }> {
+  }): Promise<{ windows: LiveLimitWindow[]; metadata: Record<string, unknown> }> {
     const rateLimits = parseClaudeRateLimits(await this.readUsageCommandOutput(options.traceLogger));
     const ownersBySessionId = groupSessionOwners(options.parsedSessionFiles);
     const ownerKeys = options.selectedEvents.map((event) => event.ownerKey ?? uniqueSessionOwner(ownersBySessionId, event.sessionId));
@@ -413,8 +400,8 @@ export class ClaudeUsageProvider extends UsageProviderBase {
       `Account events=${accountEvents.length} unowned=${unownedEvents} otherAccounts=${ownerKeys.length - accountEvents.length - unownedEvents}`
     );
     return {
-      windows: await buildLiveLimitWindows({
-        root: this.root,
+      windows: buildLiveLimitWindows({
+        previousSamples: await readLimitSamples(this.root, this.id),
         planId: options.planId,
         limits: rateLimits.limits,
         events: accountEvents,
@@ -1049,93 +1036,44 @@ function buildClaudeReportMetadata(rateLimits: ClaudeRateLimits, credits: Claude
   };
 }
 
-async function buildLiveLimitWindows(options: {
-  root: string;
+function buildLiveLimitWindows(options: {
+  previousSamples: LimitSample[];
   planId: string;
   limits: ClaudeUsageLimit[];
   events: ParsedUsageEvent[];
   now: Date;
   traceLogger?: ProviderTraceLogger;
-}): Promise<ClaudeLimitWindow[]> {
+}): LiveLimitWindow[] {
   traceClaude(options.traceLogger, `Plan ${options.planId} usage limits: ${JSON.stringify(options.limits)}`);
-  const previousSamples = await readClaudeLimitSamples(options.root);
   return options.limits.flatMap((limit) => {
     const modelName = limit.scope?.model?.display_name;
     if (!CLAUDE_LIMIT_WINDOW_MINUTES[limit.kind] || !limit.resets_at || (limit.kind === "weekly_scoped" && !modelName)) {
       return [];
     }
 
-    const sample: ClaudeLimitSample = {
-      planId: options.planId,
-      limitId: modelName ? `${limit.kind}:${modelName}` : limit.kind,
-      resetsAt: toUtcIso(Math.round(Date.parse(limit.resets_at) / 60_000) * 60_000),
-      sampledAt: toUtcIso(options.now.getTime()),
-      percent: limit.percent_precise
-    };
-    const baseline = previousSamples.find(
-      (previous) =>
-        previous.planId === sample.planId &&
-        previous.limitId === sample.limitId &&
-        previous.resetsAt === sample.resetsAt
-    );
-    const window = buildLiveLimitWindowRow(limit.kind, modelName, sample, baseline, options.events);
+    const modelSlug = modelName?.toLowerCase().replace(SCOPED_MODEL_ONLY_SUFFIX, "").replace(NON_SLUG_CHARACTERS, "-");
+    const live = buildLiveLimitWindow({
+      previousSamples: options.previousSamples,
+      sample: createLimitSample(
+        options.planId,
+        modelName ? `${limit.kind}:${modelName}` : limit.kind,
+        limit.resets_at,
+        options.now,
+        limit.percent_precise
+      ),
+      scope: limit.kind === "session" ? "primary" : "secondary",
+      modelType: modelName,
+      windowMinutes: CLAUDE_LIMIT_WINDOW_MINUTES[limit.kind],
+      events: modelSlug ? options.events.filter((event) => event.modelId.includes(modelSlug)) : options.events,
+      toServiceTierUsage
+    });
+    const { window } = live;
     traceClaude(
       options.traceLogger,
       `Live window ${window.limitId}: ${window.minUsedPercent}% -> ${window.maxUsedPercent}% pairedFrom=${window.firstSeenUtcIso} events=${window.eventCount} credits=${window.totals.estimatedCredits}`
     );
-    return [{ window, baseline, sample }];
+    return [live];
   });
-}
-
-function nextLimitBaseline({ window, baseline, sample }: ClaudeLimitWindow, reported: boolean): ClaudeLimitSample | undefined {
-  if (baseline?.percent === sample.percent) {
-    return baseline;
-  }
-
-  const awaitingReport = sample.percent > (baseline?.percent ?? 0) && window.eventCount > 0;
-  return reported || !awaitingReport ? sample : baseline;
-}
-
-function buildLiveLimitWindowRow(
-  kind: string,
-  modelName: string | undefined,
-  sample: ClaudeLimitSample,
-  baseline: ClaudeLimitSample | undefined,
-  events: ParsedUsageEvent[]
-): LimitWindowRow {
-  const windowMinutes = CLAUDE_LIMIT_WINDOW_MINUTES[kind];
-  const windowStartMs = Date.parse(sample.resetsAt) - windowMinutes * 60_000;
-  const pairedFromMs = baseline ? Date.parse(baseline.sampledAt) : windowStartMs;
-  const sampledAtMs = Date.parse(sample.sampledAt);
-  const basePercent = baseline?.percent ?? 0;
-  const modelSlug = modelName?.toLowerCase().replace(SCOPED_MODEL_ONLY_SUFFIX, "").replace(NON_SLUG_CHARACTERS, "-");
-  const pairedEvents = events.filter(
-    (event) =>
-      event.timestampMs > pairedFromMs &&
-      event.timestampMs <= sampledAtMs &&
-      (!modelSlug || event.modelId.includes(modelSlug))
-  );
-  const totals = sumUsageTotals(pairedEvents.map((event) => event.totals));
-  const usedPercent = Math.round((sample.percent - basePercent) * CLAUDE_PERCENT_PRECISION_SCALE) / CLAUDE_PERCENT_PRECISION_SCALE;
-
-  return {
-    scope: kind === "session" ? "primary" : "secondary",
-    planType: sample.planId,
-    limitId: sample.limitId,
-    modelType: modelName,
-    windowMinutes,
-    startTimeUtcIso: toUtcIso(windowStartMs),
-    endTimeUtcIso: sample.resetsAt,
-    firstSeenUtcIso: toUtcIso(pairedFromMs),
-    lastSeenUtcIso: sample.sampledAt,
-    minUsedPercent: basePercent,
-    maxUsedPercent: sample.percent,
-    measuredUsedPercent: usedPercent > 0 && totals.estimatedCredits > 0 ? usedPercent : null,
-    pairedUsageStartUtcIso: baseline?.sampledAt,
-    totals,
-    modelUsage: sumServiceTierUsage(pairedEvents.map(toServiceTierUsage)),
-    eventCount: totals.eventCount
-  };
 }
 
 function toServiceTierUsage(event: ParsedUsageEvent): ServiceTierUsageRow {
@@ -1145,20 +1083,4 @@ function toServiceTierUsage(event: ParsedUsageEvent): ServiceTierUsageRow {
     priceMultiplier: claudeSpeedPriceMultiplier(event.modelId, event.usage.speed),
     totals: event.totals
   };
-}
-
-function toUtcIso(value: number): string {
-  return new Date(value).toISOString().replace(".000Z", "Z");
-}
-
-function buildUserIdHash(parts: string[]): string | null {
-  if (parts.some((part) => !part)) {
-    return null;
-  }
-
-  return createHash("md5").update(parts.join("-")).digest("hex");
-}
-
-function normalizeAnalyticsAgentName(label: string): string {
-  return label.replace(/\s+/g, "");
 }

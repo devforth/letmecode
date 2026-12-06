@@ -9,13 +9,14 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import test from "node:test";
 import { zstdCompressSync } from "node:zlib";
-import "./model-pricing.mock.mjs";
+import { modelPricingRequests } from "./model-pricing.mock.mjs";
 import {
   AntigravityUsageProvider,
   parseAntigravityQuotaEntries
 } from "../dist/providers/antigravity.js";
 import { ClaudeUsageProvider } from "../dist/providers/claude.js";
 import { CodexUsageProvider } from "../dist/providers/codex.js";
+import { GrokBuildUsageProvider } from "../dist/providers/grok-build/provider.js";
 import {
   buildAnonymousUsagePayload,
   buildAnonymousUsageReports,
@@ -404,15 +405,8 @@ function claudeIdeToolsAttachment({
 
 test("provider registry stays UI-generic", async () => {
   const providers = createProviders();
-  assert.equal(providers.length, 4);
-  assert.equal(providers[0].id, "codex");
-  assert.equal(providers[1].id, "claude");
-  assert.equal(providers[2].id, "copilot");
-  assert.equal(providers[3].id, "antigravity");
-  assert.equal(typeof providers[0].getStats, "function");
-  assert.equal(typeof providers[1].getStats, "function");
-  assert.equal(typeof providers[2].getStats, "function");
-  assert.equal(typeof providers[3].getStats, "function");
+  assert.deepEqual(providers.map((provider) => provider.id), ["codex", "claude", "copilot", "antigravity", "grok-build"]);
+  assert.ok(providers.every((provider) => typeof provider.getStats === "function"));
 });
 
 test("numberOrZero accepts numeric strings without dropping them to zero", () => {
@@ -5252,5 +5246,228 @@ test("ClaudeUsageProvider attaches whitelisted get_usage numbers and the credits
         credits_per_million_tokens: { "claude-sonnet-5": 1283 }
       }
     });
+  });
+});
+
+const grokResetsAt = "2026-12-15T09:41:14Z";
+
+function grokModelUsage(inputTokens, cachedReadTokens, outputTokens, modelCalls = 1) {
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cacheCreationTokens: 0,
+    reasoningTokens: outputTokens - 1,
+    totalTokens: inputTokens + outputTokens,
+    modelCalls
+  };
+}
+
+function grokTurn(turnNumber, endedAt, usage) {
+  return {
+    turnNumber,
+    endedAt,
+    turnId: `turn-${endedAt}`,
+    ...usage,
+    turnCount: 1,
+    primaryModelId: "grok-4.7",
+    modelUsage: { "grok-4.7": usage }
+  };
+}
+
+async function writeGrokSession(home, sessionId, turns) {
+  const target = path.join(home, ".grok", "agent-host", "sessions", sessionId);
+  await fs.mkdir(target, { recursive: true });
+  await fs.writeFile(path.join(target, "meta.json"), JSON.stringify({ schemaVersion: 1, sessionId }), "utf8");
+  if (turns) {
+    await fs.writeFile(path.join(target, "usage.json"), JSON.stringify({ sessionId, updatedAt: turns.at(-1).endedAt, turns }), "utf8");
+  }
+}
+
+async function writeGrokAuth(home, userId) {
+  await fs.mkdir(path.join(home, ".grok"), { recursive: true });
+  await fs.writeFile(
+    path.join(home, ".grok", "auth.json"),
+    JSON.stringify({ [`cursor::${userId}`]: { key: "secret", auth_mode: "cursor", user_id: userId, email: null } }),
+    "utf8"
+  );
+}
+
+function grokUsageOutput(usedPercent, period = null) {
+  return async () =>
+    JSON.stringify({ status: "ok", plan: "Free", period, usedPercent, resetsAt: grokResetsAt, payAsYouGo: { mode: "disabled" }, partialFailure: null });
+}
+
+function grokUserIdHash(userId) {
+  return createHash("md5").update(`GrokBuild(Cursor)-${userId}`).digest("hex");
+}
+
+async function sampleGrokBuild(root, usedPercent, now) {
+  const stats = await new GrokBuildUsageProvider({
+    root,
+    readUsageCommandOutput: grokUsageOutput(usedPercent),
+    now: () => new Date(now)
+  }).getStats();
+  await stats.saveLimitBaselines(selectReportedWindows(stats));
+  return stats;
+}
+
+test("GrokBuildUsageProvider counts usage.json turns from the WSL and Windows homes with uncached input by subtraction", async () => {
+  await withTempRoot(async (root) => {
+    const windowsHome = path.join(root, "windows-home");
+    await writeGrokAuth(root, "user-1");
+    await writeGrokSession(root, "run", [grokTurn(1, "2026-12-06T14:03:34.056992371+00:00", grokModelUsage(15_445, 6_784, 45))]);
+    await writeGrokSession(root, "subagent-parent", [
+      grokTurn(1, "2026-12-06T14:10:01.000000000+00:00", grokModelUsage(11_403, 3_840, 26)),
+      grokTurn(1, "2026-12-06T14:10:02.100000000+00:00", grokModelUsage(51_711, 37_632, 210, 3))
+    ]);
+    await writeGrokSession(root, "subagent-child");
+    await writeGrokSession(windowsHome, "windows-run", [
+      grokTurn(1, "2026-12-05T10:00:00.000000000+00:00", grokModelUsage(20_000, 10_000, 100, 2))
+    ]);
+
+    const stats = await new GrokBuildUsageProvider({
+      root,
+      readWindowsHome: async () => windowsHome,
+      readUsageCommandOutput: grokUsageOutput(12),
+      now: () => new Date("2026-12-06T14:20:00.000Z")
+    }).getStats();
+
+    assert.equal(stats.summary.rootPath, [path.join(root, ".grok"), path.join(windowsHome, ".grok")].join(", "));
+    assert.equal(stats.summary.filesScanned, 3);
+    assert.equal(stats.summary.tokenEvents, 4);
+    const { estimatedCredits, ...tokens } = stats.summary.totals;
+    assert.deepEqual(tokens, {
+      inputTokens: 40_303,
+      outputTokens: 381,
+      cacheReadInputTokens: 58_256,
+      cacheWriteInputTokens: 0,
+      cacheWrite5mInputTokens: 0,
+      cacheWrite1hInputTokens: 0,
+      reasoningOutputTokens: 377,
+      totalTokens: 98_940,
+      eventCount: 4
+    });
+    assert.ok(Math.abs(estimatedCredits - 11.202) < 0.0000001);
+    assert.deepEqual(stats.summary.distinctPlanTypes, ["Free"]);
+    assert.deepEqual(stats.dayUsage.map((day) => [day.dayKey, day.totals.eventCount]), [["2026-12-06", 3], ["2026-12-05", 1]]);
+    assert.deepEqual(stats.warnings, []);
+    assert.equal(stats.limitsFailed, false);
+    assert.deepEqual(stats.analytics, { agentName: "GrokBuild(Cursor)", userIdHash: grokUserIdHash("user-1") });
+    assert.deepEqual(modelPricingRequests.find((request) => request.slugs.includes("grok-4-7")), {
+      slugs: ["grok-4-7"],
+      available_in: { main: ["grok_build"], other: [] }
+    });
+
+    const [window] = stats.primaryLimitWindows;
+    assert.deepEqual(
+      [window.planType, window.limitId, window.windowMinutes, window.startTimeUtcIso, window.endTimeUtcIso],
+      ["Free", "monthly", 30 * 24 * 60, "2026-11-15T09:41:00Z", "2026-12-15T09:41:00Z"]
+    );
+    assert.deepEqual([window.minUsedPercent, window.maxUsedPercent, window.measuredUsedPercent, window.eventCount], [0, 12, 12, 4]);
+    assert.equal(window.totals.inputTokens, 40_303);
+  });
+});
+
+test("GrokBuildUsageProvider prices each model call of a turn below or above the long-context threshold", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokSession(root, "long", [
+      grokTurn(1, "2026-12-06T14:00:00.000000000+00:00", grokModelUsage(450_000, 300_000, 3_000, 3)),
+      grokTurn(2, "2026-12-06T14:05:00.000000000+00:00", grokModelUsage(250_000, 200_000, 1_000))
+    ]);
+
+    const stats = await new GrokBuildUsageProvider({
+      root,
+      readUsageCommandOutput: grokUsageOutput(20),
+      now: () => new Date("2026-12-06T14:20:00.000Z")
+    }).getStats();
+
+    assert.ok(Math.abs(stats.summary.totals.estimatedCredits - (46.8 + 41.2)) < 0.0000001);
+  });
+});
+
+test("GrokBuildUsageProvider pairs the next usage sample with the tokens since the reported one", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokAuth(root, "user-1");
+    const turns = [grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))];
+    await writeGrokSession(root, "session", turns);
+    await sampleGrokBuild(root, 12, "2026-12-06T14:05:00.000Z");
+
+    turns.push(grokTurn(2, "2026-12-06T14:10:00.000000000+00:00", grokModelUsage(40_000, 30_000, 500, 2)));
+    await writeGrokSession(root, "session", turns);
+    const stats = await sampleGrokBuild(root, 15.5, "2026-12-06T14:15:00.000Z");
+
+    const [window] = stats.primaryLimitWindows;
+    assert.deepEqual([window.minUsedPercent, window.maxUsedPercent, window.measuredUsedPercent], [12, 15.5, 3.5]);
+    assert.equal(window.pairedUsageStartUtcIso, "2026-12-06T14:05:00Z");
+    assert.deepEqual([window.eventCount, window.totals.inputTokens, window.totals.cacheReadInputTokens], [1, 10_000, 30_000]);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, ".letmecode", "grok-build-limit-samples.json"), "utf8")), [
+      { planId: "Free", limitId: "monthly", resetsAt: "2026-12-15T09:41:00Z", sampledAt: "2026-12-06T14:15:00Z", percent: 15.5 }
+    ]);
+
+    const [report] = await buildAnonymousUsageReports([stats]);
+    assert.deepEqual(
+      {
+        agent: report.agent,
+        model_type: report.model_type,
+        limit_class: report.limit_class,
+        plan_id: report.plan_id,
+        userid_hash: report.userid_hash,
+        window_duration_seconds: report.window_duration_seconds,
+        paired_from_utc_iso: report.paired_from_utc_iso,
+        used_percents: report.used_percents,
+        usage_raw: report.usage_raw
+      },
+      {
+        agent: "GrokBuild(Cursor)",
+        model_type: "monthly",
+        limit_class: "All",
+        plan_id: "Free",
+        userid_hash: grokUserIdHash("user-1"),
+        window_duration_seconds: 30 * 24 * 60 * 60,
+        paired_from_utc_iso: "2026-12-06T14:05:00Z",
+        used_percents: 3.5,
+        usage_raw: {
+          "grok-4.7": {
+            standard: {
+              price_multiplier: 1,
+              output: 500,
+              input_non_cache: 10_000,
+              input_cache_read: 30_000,
+              input_cache_w5m: 0,
+              input_cache_w1h: 0
+            }
+          }
+        }
+      }
+    );
+  });
+});
+
+test("GrokBuildUsageProvider does not run grok without Grok Build sessions", async () => {
+  await withTempRoot(async (root) => {
+    const stats = await new GrokBuildUsageProvider({
+      root,
+      readUsageCommandOutput: async () => assert.fail("grok usage must not run")
+    }).getStats();
+
+    assert.equal(stats.summary.tokenEvents, 0);
+    assert.deepEqual(stats.primaryLimitWindows, []);
+    assert.equal(stats.saveLimitBaselines, undefined);
+    assert.deepEqual(stats.warnings, [`No Grok Build session files found under ${path.join(root, ".grok")}.`]);
+  });
+});
+
+test("GrokBuildUsageProvider reports no window for a plan period it does not know yet", async () => {
+  await withTempRoot(async (root) => {
+    await writeGrokSession(root, "session", [grokTurn(1, "2026-12-06T14:03:00.000000000+00:00", grokModelUsage(15_000, 5_000, 100))]);
+
+    const stats = await new GrokBuildUsageProvider({ root, readUsageCommandOutput: grokUsageOutput(12, "weekly") }).getStats();
+
+    assert.deepEqual(stats.primaryLimitWindows, []);
+    assert.equal(stats.limitsFailed, true);
+    assert.deepEqual(stats.warnings, [
+      'Grok Build plan limits are unavailable: unsupported grok usage status ok with period "weekly".'
+    ]);
   });
 });

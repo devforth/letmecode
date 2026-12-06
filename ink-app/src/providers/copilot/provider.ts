@@ -15,9 +15,9 @@ import {
 } from "./otel/configure.js";
 import { discoverCopilotOtelFiles } from "./otel/discover.js";
 import { parseCopilotOtelFiles, type CopilotUsageEvent } from "./otel/parse.js";
+import { subtractOneUtcCalendarMonth } from "../limits.js";
 import {
   getCopilotUserInfo,
-  subtractOneUtcCalendarMonth,
   type CopilotQuota,
   type CopilotQuotaInfo,
   type CopilotUserInfoResult

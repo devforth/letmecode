@@ -10,9 +10,9 @@ import {
 
 import {
   parseCopilotQuota,
-  getCopilotUserInfo,
-  subtractOneUtcCalendarMonth
+  getCopilotUserInfo
 } from "../dist/providers/copilot/quota.js";
+import { subtractOneUtcCalendarMonth } from "../dist/providers/limits.js";
 import { parseCopilotOtelFiles } from "../dist/providers/copilot/otel/parse.js";
 import { discoverCopilotOtelFiles } from "../dist/providers/copilot/otel/discover.js";
 import {

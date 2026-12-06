@@ -21,6 +21,7 @@ import {
   createLimitWindowAggregates,
   numberOrZero
 } from "./limits.js";
+import { normalizeAnalyticsAgentName } from "./analytics-identity.js";
 import { readJsonlLines } from "./jsonl-lines.js";
 import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import {
@@ -415,10 +416,6 @@ function normalizeBase64Url(value: string): string {
   const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
   const paddingLength = (4 - (normalized.length % 4)) % 4;
   return normalized + "=".repeat(paddingLength);
-}
-
-function normalizeAnalyticsAgentName(label: string): string {
-  return label.replace(/\s+/g, "");
 }
 
 function createEmptyRawUsage(): RawUsage {

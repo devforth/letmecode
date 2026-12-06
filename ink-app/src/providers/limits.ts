@@ -100,6 +100,27 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
+/**
+ * Subtract one calendar month from a date in UTC, clamping the day so that, e.g.
+ * 2026-03-31 → 2026-02-28 and 2024-03-31 → 2024-02-29. A reset on the first of a
+ * month maps to the first of the previous month. Used to derive the start of the
+ * current monthly billing window from its reset (end) date.
+ */
+export function subtractOneUtcCalendarMonth(value: Date): Date {
+  const result = new Date(value);
+  const originalDay = result.getUTCDate();
+
+  result.setUTCDate(1);
+  result.setUTCMonth(result.getUTCMonth() - 1);
+
+  const daysInTargetMonth = new Date(
+    Date.UTC(result.getUTCFullYear(), result.getUTCMonth() + 1, 0)
+  ).getUTCDate();
+
+  result.setUTCDate(Math.min(originalDay, daysInTargetMonth));
+  return result;
+}
+
 export type LimitFullValueEstimate = {
   /** Point estimate, in the same unit as `usedValue` (e.g. credits or USD). */
   point: number;

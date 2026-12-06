@@ -1,6 +1,6 @@
 # LetMeCode
 
-Terminal AI token-usage and API-equivalent value dashboard for Codex, Claude, Copilot, and Antigravity.
+Terminal AI token-usage and API-equivalent value dashboard for Codex, Claude, Copilot, Antigravity, and Grok Build.
 
 Inspect provider limits, locally recorded token usage, daily activity, and model-level API-equivalent cost estimates in a terminal UI. Subscription quota percentages come from the providers; dollar values are estimates at public API rates, not subscription invoices.
 
@@ -40,12 +40,15 @@ Claude plan limits are read through Claude Code (`claude` on PATH, the VS Code e
 
 Codex usage is read from the session rollouts of `~/.codex` and, under WSL, of the Windows user's `.codex` (Codex desktop app), compressed `.jsonl.zst` rollouts included. A limit window is reported for the ChatGPT account whose account-scoped rollouts used it, so the plan limits of different accounts are never mixed.
 
+Grok Build plan usage is read with `grok usage --json` from `~/.grok/bin/grok`, and tokens from the `usage.json` of each session in `~/.grok/agent-host/sessions`. Under WSL, the Windows user's Grok Build sessions are counted too.
+
 ## Providers
 
 - Codex
 - Claude
 - Copilot
 - Antigravity
+- Grok Build (Cursor)
 
 ## Preview
 
