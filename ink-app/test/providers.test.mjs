@@ -1713,7 +1713,7 @@ test("CopilotUsageProvider returns quota windows even when no OTEL files exist",
   });
 });
 
-test("CopilotUsageProvider joins the AI Credits window with in-window OTEL usage", async () => {
+test("CopilotUsageProvider pairs the AI Credits window from the billing start when OTEL predates it", async () => {
   await withTempRoot(async (root) => {
     const inWindowSec = Math.floor(Date.UTC(2026, 5, 15) / 1000); // 2026-06-15
     const beforeWindowSec = Math.floor(Date.UTC(2026, 4, 15) / 1000); // 2026-05-15 (outside)
@@ -1743,6 +1743,7 @@ test("CopilotUsageProvider joins the AI Credits window with in-window OTEL usage
     const stats = await new CopilotUsageProvider({
       root,
       env: {},
+      now: () => new Date("2026-06-20T00:00:00Z"),
       fetchUserInfo: async () => ({
         quotaInfo: {
           plan: "individual",
@@ -1774,10 +1775,13 @@ test("CopilotUsageProvider joins the AI Credits window with in-window OTEL usage
     const row = stats.primaryLimitWindows[0];
     assert.equal(row.limitId, "premium_interactions");
     assert.equal(row.modelType, "AI Credits");
-    assert.equal(row.startTimeUtcIso, "2026-06-01T00:00:00.000Z");
-    assert.equal(row.endTimeUtcIso, "2026-07-01T00:00:00.000Z");
+    assert.equal(row.startTimeUtcIso, "2026-06-01T00:00:00Z");
+    assert.equal(row.endTimeUtcIso, "2026-07-01T00:00:00Z");
     assert.equal(row.windowMinutes, 30 * 24 * 60); // June = 30 days
+    assert.equal(row.minUsedPercent, 0);
     assert.equal(row.maxUsedPercent, 1.9); // official quota percentage from the API
+    assert.equal(row.measuredUsedPercent, 1.9);
+    assert.equal(row.pairedUsageStartUtcIso, undefined);
     // Totals = only the in-window OTEL event.
     assert.equal(row.eventCount, 1);
     assert.equal(row.totals.inputTokens, 80000);
@@ -1796,6 +1800,7 @@ test("CopilotUsageProvider warns when cache tokens are missing so cost cannot be
   await withTempRoot(async (root) => {
     const inWindowSec = Math.floor(Date.UTC(2026, 5, 15) / 1000);
     await writeCopilotOtel(root, [
+      copilotOtelUsage("gpt-5-mini", "2026-05-20T00:00:00Z"),
       JSON.stringify({
         hrTime: [inWindowSec, 0],
         attributes: {
@@ -1810,6 +1815,7 @@ test("CopilotUsageProvider warns when cache tokens are missing so cost cannot be
     const stats = await new CopilotUsageProvider({
       root,
       env: {},
+      now: () => new Date("2026-06-20T00:00:00Z"),
       fetchUserInfo: async () => ({
         quotaInfo: {
           plan: "individual",
@@ -1836,6 +1842,7 @@ test("CopilotUsageProvider flags incomplete telemetry when official usage has no
     const stats = await new CopilotUsageProvider({
       root,
       env: {},
+      now: () => new Date("2026-06-20T00:00:00Z"),
       fetchUserInfo: async () => ({
         quotaInfo: {
           plan: "individual",
@@ -1852,8 +1859,7 @@ test("CopilotUsageProvider flags incomplete telemetry when official usage has no
     assert.equal(stats.primaryLimitWindows.length, 1);
     const row = stats.primaryLimitWindows[0];
     assert.equal(row.eventCount, 0);
-    // Not a trusted $0 — cost is marked unknown for the UI to render "-".
-    assert.equal(row.totals.estimatedCreditsStatus, "unavailable");
+    assert.equal(row.measuredUsedPercent, null);
     assert.equal(
       stats.warnings.some((w) => w.includes("Local token totals are incomplete")),
       true
@@ -1942,9 +1948,9 @@ function copilotUserInfo(premiumUsedPercent, { tokenBasedBilling = true, userId 
   });
 }
 
-function copilotOtelUsage(model) {
+function copilotOtelUsage(model, endedAt) {
   return JSON.stringify({
-    hrTime: [Math.floor(Date.UTC(2026, 5, 15) / 1000), 0],
+    hrTime: [Date.parse(endedAt) / 1000, 0],
     attributes: {
       "gen_ai.response.model": model,
       "gen_ai.operation.name": "chat",
@@ -1956,14 +1962,39 @@ function copilotOtelUsage(model) {
   });
 }
 
-test("Copilot reports the AI Credits window under the GitHub user id hash", async () => {
-  await withTempRoot(async (root) => {
-    await writeCopilotOtel(root, [copilotOtelUsage("claude-sonnet-4-6")]);
-    const stats = await new CopilotUsageProvider({ root, env: {}, fetchUserInfo: copilotUserInfo(12.5) }).getStats();
+function copilotStats(root, now, fetchUserInfo) {
+  return new CopilotUsageProvider({ root, env: {}, now: () => new Date(now), fetchUserInfo }).getStats();
+}
 
-    assert.deepEqual(stats.analytics, { agentName: "Copilot", userIdHash: copilotUserIdHash });
+async function copilotReportedLimits(root, now, fetchUserInfo) {
+  return selectReportedWindows(await copilotStats(root, now, fetchUserInfo)).map((window) => window.limitId);
+}
+
+const copilotSonnetUsageRaw = {
+  "claude-sonnet-4-6": {
+    standard: {
+      price_multiplier: 1,
+      output: 1_000,
+      input_non_cache: 80_000,
+      input_cache_w5m: 10_000,
+      input_cache_w1h: 0,
+      input_cache_read: 20_000
+    }
+  }
+};
+
+test("Copilot reports AI Credits pairs between samples under the GitHub user id hash", async () => {
+  await withTempRoot(async (root) => {
+    await writeCopilotOtel(root, [
+      copilotOtelUsage("gpt-5-mini", "2026-05-20T00:00:00Z"),
+      copilotOtelUsage("claude-sonnet-4-6", "2026-06-15T00:00:00Z"),
+      copilotOtelUsage("claude-sonnet-4-6", "2026-06-25T00:00:00Z")
+    ]);
+    const first = await copilotStats(root, "2026-06-20T00:00:00Z", copilotUserInfo(12.5));
+
+    assert.deepEqual(first.analytics, { agentName: "Copilot", userIdHash: copilotUserIdHash });
     assert.deepEqual(
-      (await buildAnonymousUsageReports([stats])).map(({ letmecode_version, ...report }) => report),
+      (await buildAnonymousUsageReports([first])).map(({ letmecode_version, ...report }) => report),
       [
         {
           agent: "Copilot",
@@ -1972,46 +2003,70 @@ test("Copilot reports the AI Credits window under the GitHub user id hash", asyn
           userid_hash: copilotUserIdHash,
           plan_id: "individual",
           window_duration_seconds: 30 * 24 * 60 * 60,
-          window_start_utc_iso: "2026-06-01T00:00:00.000Z",
-          window_end_utc_iso: "2026-07-01T00:00:00.000Z",
+          window_start_utc_iso: "2026-06-01T00:00:00Z",
+          window_end_utc_iso: "2026-07-01T00:00:00Z",
           paired_from_utc_iso: undefined,
           used_percents: 12.5,
           used_exhausted: false,
           value_dollars: 0.2985,
-          usage_raw: {
-            "claude-sonnet-4-6": {
-              standard: {
-                price_multiplier: 1,
-                output: 1_000,
-                input_non_cache: 80_000,
-                input_cache_w5m: 10_000,
-                input_cache_w1h: 0,
-                input_cache_read: 20_000
-              }
-            }
-          },
+          usage_raw: copilotSonnetUsageRaw,
           metadata: undefined
         }
       ]
     );
+
+    await first.saveLimitBaselines(selectReportedWindows(first));
+    const second = await copilotStats(root, "2026-06-30T00:00:00Z", copilotUserInfo(20));
+    assert.deepEqual(
+      (await buildAnonymousUsageReports([second])).map((report) => [
+        report.paired_from_utc_iso,
+        report.used_percents,
+        report.value_dollars,
+        report.usage_raw
+      ]),
+      [["2026-06-20T00:00:00Z", 7.5, 0.2985, copilotSonnetUsageRaw]]
+    );
   });
 });
 
-test("Copilot does not report premium requests, unpriced or small AI Credits windows, or an unknown user", async () => {
+test("Copilot pairs AI Credits only from a baseline that local OTEL events predate", async () => {
   await withTempRoot(async (root) => {
-    const reportedLimits = async (fetchUserInfo) =>
-      selectReportedWindows(await new CopilotUsageProvider({ root, env: {}, fetchUserInfo }).getStats()).map(
-        (window) => window.limitId
-      );
+    await writeCopilotOtel(root, [
+      copilotOtelUsage("claude-sonnet-4-6", "2026-06-12T00:00:00Z"),
+      copilotOtelUsage("claude-sonnet-4-6", "2026-06-18T00:00:00Z")
+    ]);
+    const run = async (now, usedPercent) => {
+      const stats = await copilotStats(root, now, copilotUserInfo(usedPercent));
+      const reported = selectReportedWindows(stats);
+      await stats.saveLimitBaselines(reported);
+      return reported.map((window) => [window.pairedUsageStartUtcIso, window.measuredUsedPercent]);
+    };
 
-    await writeCopilotOtel(root, [copilotOtelUsage("claude-sonnet-4-6")]);
-    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5)), ["premium_interactions"]);
-    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5, { tokenBasedBilling: false })), []);
-    assert.deepEqual(await reportedLimits(copilotUserInfo(3)), []);
-    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5, { userId: null })), []);
+    assert.deepEqual(await run("2026-06-10T00:00:00Z", 2), []);
+    assert.deepEqual(await run("2026-06-15T00:00:00Z", 5), []);
+    assert.deepEqual(await run("2026-06-20T00:00:00Z", 9), [["2026-06-15T00:00:00Z", 4]]);
+  });
+});
 
-    await writeCopilotOtel(root, [copilotOtelUsage("claude-sonnet-4-6"), copilotOtelUsage("unpriced-model")]);
-    assert.deepEqual(await reportedLimits(copilotUserInfo(12.5)), []);
+test("Copilot does not report premium requests, unpriced, small or full AI Credits windows, or an unknown user", async () => {
+  await withTempRoot(async (root) => {
+    const now = "2026-06-20T00:00:00Z";
+    await writeCopilotOtel(root, [
+      copilotOtelUsage("gpt-5-mini", "2026-05-20T00:00:00Z"),
+      copilotOtelUsage("claude-sonnet-4-6", "2026-06-15T00:00:00Z")
+    ]);
+    assert.deepEqual(await copilotReportedLimits(root, now, copilotUserInfo(12.5)), ["premium_interactions"]);
+    assert.deepEqual(await copilotReportedLimits(root, now, copilotUserInfo(12.5, { tokenBasedBilling: false })), []);
+    assert.deepEqual(await copilotReportedLimits(root, now, copilotUserInfo(3)), []);
+    assert.deepEqual(await copilotReportedLimits(root, now, copilotUserInfo(100)), []);
+    assert.deepEqual(await copilotReportedLimits(root, now, copilotUserInfo(12.5, { userId: null })), []);
+
+    await writeCopilotOtel(root, [
+      copilotOtelUsage("gpt-5-mini", "2026-05-20T00:00:00Z"),
+      copilotOtelUsage("claude-sonnet-4-6", "2026-06-15T00:00:00Z"),
+      copilotOtelUsage("unpriced-model", "2026-06-16T00:00:00Z")
+    ]);
+    assert.deepEqual(await copilotReportedLimits(root, now, copilotUserInfo(12.5)), []);
   });
 });
 

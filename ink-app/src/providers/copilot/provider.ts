@@ -9,6 +9,13 @@ import {
   type ProviderStatsOptions
 } from "../contract.js";
 import { buildUserIdHash, normalizeAnalyticsAgentName } from "../analytics-identity.js";
+import { readLimitSamples, type LimitSample } from "../live-limit-samples.js";
+import {
+  buildLiveLimitWindow,
+  createLimitSample,
+  saveLiveLimitBaselines,
+  type LiveLimitWindow
+} from "../live-limit-windows.js";
 import {
   configureCopilotVsCodeLogging,
   getCopilotCliOtelEnv,
@@ -25,6 +32,7 @@ import {
 } from "./quota.js";
 import {
   aggregateCopilotUsage,
+  copilotEventUsage,
   filterCopilotUsageEvents,
   type CopilotAggregatedUsage
 } from "./usage/aggregate.js";
@@ -36,6 +44,8 @@ import {
 
 // The token-metered bucket that maps to the "AI Credits" window.
 const AI_CREDITS_QUOTA_ID = "premium_interactions";
+const AI_CREDITS_MODEL_TYPE = "AI Credits";
+const FULL_QUOTA_PERCENT = 100;
 
 export { configureCopilotVsCodeLogging, getCopilotCliOtelEnv };
 export type {
@@ -54,6 +64,7 @@ export type CopilotUsageProviderOptions = {
   root?: string;
   env?: NodeJS.ProcessEnv;
   fetchUserInfo?: (options: { env: NodeJS.ProcessEnv }) => Promise<CopilotUserInfoResult>;
+  now?: () => Date;
 };
 
 type UsageLoad = {
@@ -74,15 +85,18 @@ export class CopilotUsageProvider extends UsageProviderBase {
   private readonly root: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly fetchUserInfo: (options: { env: NodeJS.ProcessEnv }) => Promise<CopilotUserInfoResult>;
+  private readonly now: () => Date;
 
   constructor(options: CopilotUsageProviderOptions = {}) {
     super("copilot", "Copilot");
     this.root = path.resolve(options.root ?? os.homedir());
     this.env = options.env ?? process.env;
     this.fetchUserInfo = options.fetchUserInfo ?? getCopilotUserInfo;
+    this.now = options.now ?? (() => new Date());
   }
 
   async getStats(_options: ProviderStatsOptions = {}): Promise<ProviderStats> {
+    const now = this.now();
     const [quotaResult, usageResult] = await Promise.allSettled([
       this.fetchUserInfo({ env: this.env }),
       this.loadUsage()
@@ -112,9 +126,9 @@ export class CopilotUsageProvider extends UsageProviderBase {
           };
     warnings.push(...usage.warnings);
 
-    const { windows, unknownLabels, windowWarnings } = quotaInfo
-      ? buildLimitWindows(quotaInfo, usage.events, usage.pricing)
-      : { windows: [], unknownLabels: [], windowWarnings: [] };
+    const { windows, liveWindows, unknownLabels, windowWarnings } = quotaInfo
+      ? buildLimitWindows(quotaInfo, usage.events, usage.pricing, await readLimitSamples(this.root, this.id), now)
+      : { windows: [], liveWindows: [], unknownLabels: [], windowWarnings: [] };
     if (unknownLabels.length > 0) {
       warnings.push(`Copilot quota usage is unknown for: ${unknownLabels.join(", ")}.`);
     }
@@ -140,6 +154,7 @@ export class CopilotUsageProvider extends UsageProviderBase {
       primaryLimitWindows: windows.filter((w) => w.scope === "primary"),
       secondaryLimitWindows: windows.filter((w) => w.scope === "secondary"),
       warnings: dedupeWarnings(warnings),
+      saveLimitBaselines: liveWindows.length > 0 ? saveLiveLimitBaselines(this.root, this.id, liveWindows) : undefined,
       analytics: { agentName, userIdHash: buildUserIdHash([agentName, userId]) }
     };
   }
@@ -224,11 +239,14 @@ type BillingWindow = {
 function buildLimitWindows(
   quotaInfo: CopilotQuotaInfo,
   events: CopilotUsageEvent[],
-  pricing: ReadonlyMap<string, ModelPricing>
-): { windows: LimitWindowRow[]; unknownLabels: string[]; windowWarnings: string[] } {
+  pricing: ReadonlyMap<string, ModelPricing>,
+  previousSamples: LimitSample[],
+  now: Date
+): { windows: LimitWindowRow[]; liveWindows: LiveLimitWindow[]; unknownLabels: string[]; windowWarnings: string[] } {
   const planType = quotaInfo.plan ?? "unknown";
   const billing = deriveBillingWindow(quotaInfo.resetAt);
   const windows: LimitWindowRow[] = [];
+  const liveWindows: LiveLimitWindow[] = [];
   const unknownLabels: string[] = [];
   const windowWarnings: string[] = [];
 
@@ -246,81 +264,65 @@ function buildLimitWindows(
       continue;
     }
 
+    const scope = PRIMARY_QUOTA_IDS.has(quota.id) ? "primary" : "secondary";
     const isAiCredits =
       quotaInfo.tokenBasedBilling === true && quota.id === AI_CREDITS_QUOTA_ID;
 
-    const startIso = billing ? billing.startIso : resolveResetIso(quotaInfo.resetAt);
-    const endIso = billing ? billing.endIso : startIso;
-    const windowMinutes = billing ? billing.windowMinutes : 0;
-
-    let measuredUsedPercent: number | null = null;
-    let totals = createEmptyUsageTotals();
-    let modelUsage: LimitWindowRow["modelUsage"] = [];
-    let eventCount = 0;
-    let firstSeenIso = startIso;
-    let lastSeenIso = startIso;
-
-    // For the metered AI Credits bucket, join the official percentage with the
-    // local OTEL token usage that falls inside this billing window.
     if (isAiCredits && billing) {
-      measuredUsedPercent = usedPercent;
-      const windowEvents = filterCopilotUsageEvents(events, billing.startMs, billing.endMs);
-      const windowUsage = aggregateCopilotUsage(windowEvents, pricing);
-      totals = windowUsage.summaryTotals;
-      modelUsage = windowUsage.modelUsage.map(standardServiceTierUsage);
-      eventCount = windowUsage.tokenEvents;
+      const live = buildLiveLimitWindow({
+        previousSamples,
+        sample: createLimitSample(planType, quota.id, billing.endIso, now, usedPercent),
+        scope,
+        modelType: AI_CREDITS_MODEL_TYPE,
+        windowMinutes: billing.windowMinutes,
+        events: events.map((event) => ({ timestampMs: event.timestampMs, ...copilotEventUsage(event, pricing) })),
+        canPairFrom: (pairedFromMs) =>
+          usedPercent < FULL_QUOTA_PERCENT && events.some((event) => event.timestampMs < pairedFromMs),
+        toServiceTierUsage: ({ modelId, totals }) => standardServiceTierUsage({ modelId, totals })
+      });
+      liveWindows.push(live);
+      windows.push(live.window);
 
-      if (windowEvents.length > 0) {
-        const times = windowEvents.map((event) => event.timestampMs);
-        firstSeenIso = new Date(Math.min(...times)).toISOString();
-        lastSeenIso = new Date(Math.max(...times)).toISOString();
-
-        // Some Copilot surfaces export no cache token attributes; without them
-        // the API-equivalent cost cannot be computed, so say so explicitly
-        // instead of presenting a misleading number.
-        if (
-          totals.cacheReadStatus === "unavailable" ||
-          totals.cacheWriteStatus === "unavailable"
-        ) {
-          windowWarnings.push(
-            "Copilot did not report cache token counts for some events, so the API-equivalent cost cannot be estimated exactly."
-          );
-        }
-      } else if (officialUsageIsPositive(quota)) {
-        // GitHub reports consumption but local telemetry has no matching events.
-        // Don't present a trusted $0 — mark the cost unknown and warn.
-        totals = {
-          ...totals,
-          estimatedCreditsStatus: "unavailable",
-          cacheReadStatus: "unavailable",
-          cacheWriteStatus: "unavailable"
-        };
+      // Some Copilot surfaces export no cache token attributes; without them
+      // the API-equivalent cost cannot be computed, so say so explicitly
+      // instead of presenting a misleading number.
+      if (
+        live.window.totals.cacheReadStatus === "unavailable" ||
+        live.window.totals.cacheWriteStatus === "unavailable"
+      ) {
+        windowWarnings.push(
+          "Copilot did not report cache token counts for some events, so the API-equivalent cost cannot be estimated exactly."
+        );
+      }
+      if (officialUsageIsPositive(quota) && filterCopilotUsageEvents(events, billing.startMs, billing.endMs).length === 0) {
         windowWarnings.push(
           "Copilot reports usage in the current billing period, but no matching local OTEL events were found. Local token totals are incomplete."
         );
       }
+      continue;
     }
 
+    const startIso = billing ? billing.startIso : resolveResetIso(quotaInfo.resetAt);
     windows.push({
-      scope: PRIMARY_QUOTA_IDS.has(quota.id) ? "primary" : "secondary",
+      scope,
       planType,
       limitId: quota.id,
-      modelType: isAiCredits ? "AI Credits" : quota.label,
-      windowMinutes,
+      modelType: isAiCredits ? AI_CREDITS_MODEL_TYPE : quota.label,
+      windowMinutes: billing ? billing.windowMinutes : 0,
       startTimeUtcIso: startIso,
-      endTimeUtcIso: endIso,
-      firstSeenUtcIso: firstSeenIso,
-      lastSeenUtcIso: lastSeenIso,
+      endTimeUtcIso: billing ? billing.endIso : startIso,
+      firstSeenUtcIso: startIso,
+      lastSeenUtcIso: startIso,
       minUsedPercent: usedPercent,
       maxUsedPercent: usedPercent,
-      measuredUsedPercent,
-      totals,
-      modelUsage,
-      eventCount
+      measuredUsedPercent: null,
+      totals: createEmptyUsageTotals(),
+      modelUsage: [],
+      eventCount: 0
     } satisfies LimitWindowRow);
   }
 
-  return { windows, unknownLabels, windowWarnings };
+  return { windows, liveWindows, unknownLabels, windowWarnings };
 }
 
 /**

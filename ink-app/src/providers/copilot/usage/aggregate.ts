@@ -59,52 +59,7 @@ export function aggregateCopilotUsage(
   const byDay = createDailyUsageAggregates();
 
   for (const event of events) {
-    const modelId = normalizeCopilotModelId(event.modelId);
-    const hasCacheInfo =
-      event.cacheReadStatus === "known" || event.cacheWriteStatus === "known";
-
-    // The reported input already INCLUDES cache-read but NOT cache-write. The
-    // cache-read bucket is preserved IN FULL; only the portion that overlaps the
-    // reported input is subtracted to derive the uncached input. Capping cacheRead
-    // at inputTokens would silently lose cache-only events (input 0, cacheRead N).
-    const reportedInput = Math.max(0, event.inputTokens);
-    const cacheRead = hasCacheInfo ? Math.max(0, event.cacheReadInputTokens) : 0;
-    const uncachedInput = hasCacheInfo
-      ? Math.max(0, reportedInput - cacheRead)
-      : reportedInput;
-    const cacheWrite = hasCacheInfo ? Math.max(0, event.cacheWriteInputTokens) : 0;
-    const output = event.outputTokens;
-    const reasoning = Math.min(event.reasoningOutputTokens, output);
-
-    const nonBillable = isNonBillableCopilotModel(modelId);
-    const estimatedCredits = hasCacheInfo
-      ? modelCostCredits(pricing.get(modelId), {
-          inputTokens: uncachedInput,
-          outputTokens: output,
-          cacheReadInputTokens: cacheRead,
-          cacheWrite5mInputTokens: cacheWrite,
-          cacheWrite1hInputTokens: 0
-        })
-      : undefined;
-    const creditsKnown = nonBillable || estimatedCredits !== undefined;
-    const estimatedCreditsStatus: UsageValueStatus = creditsKnown ? "known" : "unavailable";
-
-    const totals: UsageTotals = {
-      inputTokens: uncachedInput,
-      outputTokens: output,
-      cacheReadInputTokens: cacheRead,
-      cacheWriteInputTokens: cacheWrite,
-      cacheWrite5mInputTokens: cacheWrite,
-      cacheWrite1hInputTokens: 0,
-      reasoningOutputTokens: reasoning,
-      totalTokens: uncachedInput + cacheRead + cacheWrite + output,
-      estimatedCredits: nonBillable ? 0 : (estimatedCredits ?? 0),
-      eventCount: 1,
-      cacheReadStatus: event.cacheReadStatus,
-      cacheWriteStatus: event.cacheWriteStatus,
-      estimatedCreditsStatus
-    };
-
+    const { modelId, totals } = copilotEventUsage(event, pricing);
     const existing = byModel.get(modelId);
     if (existing) {
       addUsageTotals(existing, totals);
@@ -129,5 +84,56 @@ export function aggregateCopilotUsage(
     summaryTotals,
     distinctModels,
     tokenEvents: events.length
+  };
+}
+
+export function copilotEventUsage(event: CopilotUsageEvent, pricing: ReadonlyMap<string, ModelPricing>): ModelUsageRow {
+  const modelId = normalizeCopilotModelId(event.modelId);
+  const hasCacheInfo =
+    event.cacheReadStatus === "known" || event.cacheWriteStatus === "known";
+
+  // The reported input already INCLUDES cache-read but NOT cache-write. The
+  // cache-read bucket is preserved IN FULL; only the portion that overlaps the
+  // reported input is subtracted to derive the uncached input. Capping cacheRead
+  // at inputTokens would silently lose cache-only events (input 0, cacheRead N).
+  const reportedInput = Math.max(0, event.inputTokens);
+  const cacheRead = hasCacheInfo ? Math.max(0, event.cacheReadInputTokens) : 0;
+  const uncachedInput = hasCacheInfo
+    ? Math.max(0, reportedInput - cacheRead)
+    : reportedInput;
+  const cacheWrite = hasCacheInfo ? Math.max(0, event.cacheWriteInputTokens) : 0;
+  const output = event.outputTokens;
+  const reasoning = Math.min(event.reasoningOutputTokens, output);
+
+  const nonBillable = isNonBillableCopilotModel(modelId);
+  const estimatedCredits = hasCacheInfo
+    ? modelCostCredits(pricing.get(modelId), {
+        inputTokens: uncachedInput,
+        outputTokens: output,
+        cacheReadInputTokens: cacheRead,
+        cacheWrite5mInputTokens: cacheWrite,
+        cacheWrite1hInputTokens: 0
+      })
+    : undefined;
+  const creditsKnown = nonBillable || estimatedCredits !== undefined;
+  const estimatedCreditsStatus: UsageValueStatus = creditsKnown ? "known" : "unavailable";
+
+  return {
+    modelId,
+    totals: {
+      inputTokens: uncachedInput,
+      outputTokens: output,
+      cacheReadInputTokens: cacheRead,
+      cacheWriteInputTokens: cacheWrite,
+      cacheWrite5mInputTokens: cacheWrite,
+      cacheWrite1hInputTokens: 0,
+      reasoningOutputTokens: reasoning,
+      totalTokens: uncachedInput + cacheRead + cacheWrite + output,
+      estimatedCredits: nonBillable ? 0 : (estimatedCredits ?? 0),
+      eventCount: 1,
+      cacheReadStatus: event.cacheReadStatus,
+      cacheWriteStatus: event.cacheWriteStatus,
+      estimatedCreditsStatus
+    }
   };
 }

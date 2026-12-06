@@ -51,12 +51,14 @@ export function buildLiveLimitWindow<Event extends LiveLimitEvent>(options: {
   windowMinutes: number;
   events: Event[];
   usageLimitRefusalsMs?: number[];
+  canPairFrom?: (pairedFromMs: number) => boolean;
   toServiceTierUsage: (event: Event) => ServiceTierUsageRow;
 }): LiveLimitWindow {
-  const { sample, usageLimitRefusalsMs = [] } = options;
+  const { sample, usageLimitRefusalsMs = [], canPairFrom = () => true } = options;
   const windowStartMs = Date.parse(sample.resetsAt) - options.windowMinutes * 60_000;
-  const baseline = findLimitBaseline(options.previousSamples, sample, windowStartMs);
-  const pairedFromMs = baseline ? Date.parse(baseline.sampledAt) : windowStartMs;
+  const matchedBaseline = findLimitBaseline(options.previousSamples, sample, windowStartMs);
+  const baseline = canPairFrom(pairStartMs(matchedBaseline, windowStartMs)) ? matchedBaseline : sample;
+  const pairedFromMs = pairStartMs(baseline, windowStartMs);
   const sampledAtMs = Date.parse(sample.sampledAt);
   const basePercent = baseline?.percent ?? 0;
   const pairedEvents = options.events.filter((event) => event.timestampMs > pairedFromMs && event.timestampMs <= sampledAtMs);
@@ -93,6 +95,10 @@ export function buildLiveLimitWindow<Event extends LiveLimitEvent>(options: {
     baseline,
     sample
   };
+}
+
+function pairStartMs(baseline: LimitSample | undefined, windowStartMs: number): number {
+  return baseline ? Date.parse(baseline.sampledAt) : windowStartMs;
 }
 
 function findLimitBaseline(previousSamples: LimitSample[], sample: LimitSample, windowStartMs: number): LimitSample | undefined {
