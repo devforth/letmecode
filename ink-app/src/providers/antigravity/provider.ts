@@ -24,7 +24,7 @@ import {
 import {
   modelScopeLabel,
   modelScopeMatches,
-  normalizeAntigravityModelId
+  resolveAntigravityModelId
 } from "./models.js";
 import { parseAntigravityQuotaEntries } from "./quota-parser.js";
 import {
@@ -130,10 +130,14 @@ export class AntigravityUsageProvider extends UsageProviderBase {
       );
     }
 
+    const modelCatalog = quotaSnapshot?.modelCatalog;
+    const resolveModelId = (rawModelId: string) =>
+      resolveAntigravityModelId(rawModelId, modelCatalog);
+
     let pricing = new Map<string, ModelPricing>();
     try {
       pricing = await fetchModelPricing(
-        selectedRecords.map((record) => normalizeAntigravityModelId(record.modelId)),
+        selectedRecords.map((record) => resolveModelId(record.modelId)),
         "antigravity"
       );
     } catch {
@@ -144,7 +148,7 @@ export class AntigravityUsageProvider extends UsageProviderBase {
     const byDay = createDailyUsageAggregates();
 
     for (const record of selectedRecords) {
-      const modelId = normalizeAntigravityModelId(record.modelId);
+      const modelId = resolveModelId(record.modelId);
       const totals = usageRecordToTotals(modelId, record, pricing);
       addModelUsage(byModel, modelId, totals);
       addDailyUsage(
@@ -183,7 +187,8 @@ export class AntigravityUsageProvider extends UsageProviderBase {
           quotaSnapshot.planType,
           selectedRecords,
           quotaSnapshot.fetchedAt,
-          pricing
+          pricing,
+          resolveModelId
         )
       ) ?? [];
 
@@ -254,7 +259,8 @@ async function collectQuotaFromConnection(
     planType: status.planName ?? "unknown",
     userIdHash: status.email
       ? createHash("md5").update(status.email).digest("hex")
-      : null
+      : null,
+    modelCatalog: status.modelCatalog
   };
 }
 
@@ -263,14 +269,15 @@ function buildAntigravityLimitWindow(
   planType: string,
   records: AntigravityUsageRecord[],
   fetchedAt: number,
-  pricing: ReadonlyMap<string, ModelPricing>
+  pricing: ReadonlyMap<string, ModelPricing>,
+  resolveModelId: (rawModelId: string) => string
 ): LimitWindowRow {
   const startAt = quota.resetAt - quota.windowMinutes * 60_000;
   const byModel = new Map<string, UsageTotals>();
   const matchingTimestamps: number[] = [];
 
   for (const record of records) {
-    const modelId = normalizeAntigravityModelId(record.modelId);
+    const modelId = resolveModelId(record.modelId);
     if (
       record.timestamp < startAt ||
       record.timestamp >= quota.resetAt ||

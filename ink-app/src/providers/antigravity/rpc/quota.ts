@@ -14,20 +14,10 @@ const METADATA: AntigravityRpcMetadata = {
   locale: "en"
 };
 
-type StatusResponse = {
-  userStatus?: {
-    email?: string;
-    planStatus?: {
-      planInfo?: {
-        planName?: string;
-      };
-    };
-  };
-};
-
 export type AntigravityUserStatus = {
   email: string | null;
   planName: string | null;
+  modelCatalog: ReadonlyMap<string, string>;
 };
 
 /**
@@ -42,11 +32,63 @@ export function extractQuotaGroups(payload: unknown): AntigravityQuotaGroup[] {
   return Array.isArray(groups) ? (groups as AntigravityQuotaGroup[]) : [];
 }
 
+function normalizeDisplayName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+/**
+ * Builds the live model catalog from a GetUserStatus payload: a map from each
+ * opaque RPC model id (e.g. MODEL_PLACEHOLDER_M532) to its canonical model slug
+ * (e.g. gemini-4-neon). The slugs come from `groupedModels` keys; each
+ * `clientModelConfigs` entry is matched to its group by its label with the
+ * trailing reasoning-level suffix (e.g. " (High)") stripped.
+ */
+export function parseAntigravityModelCatalog(payload: unknown): Map<string, string> {
+  const config = asRecord(
+    asRecord(asRecord(payload)?.userStatus)?.cascadeModelConfigData
+  );
+  const catalog = new Map<string, string>();
+  if (!config) {
+    return catalog;
+  }
+
+  const slugByDisplayName = new Map<string, string>();
+  const grouped = asRecord(config.groupedModels);
+  if (grouped) {
+    for (const [slug, group] of Object.entries(grouped)) {
+      const displayName = asRecord(group)?.displayName;
+      if (typeof displayName === "string") {
+        slugByDisplayName.set(normalizeDisplayName(displayName), slug);
+      }
+    }
+  }
+
+  const configs = config.clientModelConfigs;
+  if (Array.isArray(configs)) {
+    for (const entry of configs) {
+      const record = asRecord(entry);
+      const label = record?.label;
+      const model = asRecord(record?.modelOrAlias)?.model;
+      if (typeof label !== "string" || typeof model !== "string") {
+        continue;
+      }
+
+      const baseName = normalizeDisplayName(label.replace(/\s*\([^)]*\)\s*$/, ""));
+      const slug = slugByDisplayName.get(baseName);
+      if (slug) {
+        catalog.set(model, slug);
+      }
+    }
+  }
+
+  return catalog;
+}
+
 export async function fetchAntigravityUserStatus(
   server: AntigravityLocalServer
 ): Promise<AntigravityUserStatus> {
-  const status = await rpc<
-    StatusResponse,
+  const payload = await rpc<
+    unknown,
     { metadata: AntigravityRpcMetadata }
   >(
     server,
@@ -54,9 +96,12 @@ export async function fetchAntigravityUserStatus(
     { metadata: METADATA }
   ).catch(() => null);
 
+  const status = asRecord(asRecord(payload)?.userStatus);
+  const planInfo = asRecord(asRecord(status?.planStatus)?.planInfo);
+
   return {
-    email: status?.userStatus?.email ?? null,
-    planName:
-      status?.userStatus?.planStatus?.planInfo?.planName ?? null
+    email: typeof status?.email === "string" ? status.email : null,
+    planName: typeof planInfo?.planName === "string" ? planInfo.planName : null,
+    modelCatalog: parseAntigravityModelCatalog(payload)
   };
 }

@@ -29,6 +29,7 @@ export type AntigravityQuotaSnapshot = {
   fetchedAt: number;
   planType: string;
   userIdHash: string | null;
+  modelCatalog?: ReadonlyMap<string, string>;
 };
 
 /**
