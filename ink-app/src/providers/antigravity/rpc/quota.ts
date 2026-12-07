@@ -84,6 +84,75 @@ export function parseAntigravityModelCatalog(payload: unknown): Map<string, stri
   return catalog;
 }
 
+const USER_TIER_PLAN_NAMES: Readonly<Record<string, string>> = {
+  // Individual / Google One AI tiers
+  "free-tier": "Free",
+  "g1-plus-tier": "Plus",
+  "g1-pro-tier": "Pro",
+  "g1-ultra-tier": "Ultra",
+  "g1-ultra-5x-tier": "Ultra 5x",
+  "g1-ultra-20x-tier": "Ultra 20x",
+  "gdp-premium-tier": "GDP Premium",
+
+  // Team / Business / Workspace / GCP / Gemini Enterprise tiers
+  "standard-tier": "Standard",
+  "legacy-tier": "Legacy",
+  "enterprise-tier": "Enterprise",
+  "gcp-standard-tier": "GCP Standard",
+  "gcp-enterprise-tier": "GCP Enterprise",
+  "gcp-ge-standard-tier": "Enterprise Standard",
+  "gcp-ge-plus-tier": "Enterprise Plus",
+  "gcp-ge-ultra-tier": "Enterprise Ultra",
+  "ge-workspace-business-standard-tier": "Workspace Standard",
+  "agy-business-paygo-tier": "Pay As You Go"
+};
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Resolves the Antigravity plan label from `userStatus.userTier`.
+ * `planStatus.planInfo.planName` is the inherited Windsurf/Codeium stub and
+ * reports "Pro" even for free-tier accounts, so it must not be used.
+ */
+function resolveAntigravityPlanName(
+  userStatus: Record<string, unknown> | null
+): string | null {
+  const userTier = asRecord(userStatus?.userTier);
+  if (!userTier) {
+    return null;
+  }
+
+  const tierId = nonEmptyString(userTier.id);
+  const normalizedTierId = tierId?.toLowerCase();
+  if (normalizedTierId && normalizedTierId in USER_TIER_PLAN_NAMES) {
+    return USER_TIER_PLAN_NAMES[normalizedTierId];
+  }
+
+  return (
+    nonEmptyString(userTier.name) ??
+    nonEmptyString(userTier.description) ??
+    tierId
+  );
+}
+
+export function parseAntigravityUserStatus(
+  payload: unknown
+): AntigravityUserStatus {
+  const status = asRecord(asRecord(payload)?.userStatus);
+
+  return {
+    email: typeof status?.email === "string" ? status.email : null,
+    planName: resolveAntigravityPlanName(status),
+    modelCatalog: parseAntigravityModelCatalog(payload)
+  };
+}
+
 export async function fetchAntigravityUserStatus(
   server: AntigravityLocalServer
 ): Promise<AntigravityUserStatus> {
@@ -96,12 +165,5 @@ export async function fetchAntigravityUserStatus(
     { metadata: METADATA }
   ).catch(() => null);
 
-  const status = asRecord(asRecord(payload)?.userStatus);
-  const planInfo = asRecord(asRecord(status?.planStatus)?.planInfo);
-
-  return {
-    email: typeof status?.email === "string" ? status.email : null,
-    planName: typeof planInfo?.planName === "string" ? planInfo.planName : null,
-    modelCatalog: parseAntigravityModelCatalog(payload)
-  };
+  return parseAntigravityUserStatus(payload);
 }

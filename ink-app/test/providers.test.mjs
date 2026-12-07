@@ -14,7 +14,8 @@ import { zstdCompressSync } from "node:zlib";
 import { installModelPricingMock, modelPricingRequests } from "./model-pricing.mock.mjs";
 import {
   AntigravityUsageProvider,
-  parseAntigravityQuotaEntries
+  parseAntigravityQuotaEntries,
+  parseAntigravityUserStatus
 } from "../dist/providers/antigravity.js";
 import { ClaudeUsageProvider } from "../dist/providers/claude.js";
 import { CodexUsageProvider } from "../dist/providers/codex.js";
@@ -904,6 +905,182 @@ test("Antigravity quota parser rejects unsupported buckets and unknown groups", 
   ]);
 
   assert.deepEqual(entries.map((entry) => entry.limitId), ["good"]);
+});
+
+function antigravityUserStatusPayload(userTier, overrides = {}) {
+  return {
+    userStatus: {
+      email: "user@example.com",
+      planStatus: {
+        planInfo: {
+          teamsTier: "TEAMS_TIER_PRO",
+          planName: "Pro",
+          monthlyPromptCredits: 50000,
+          monthlyFlowCredits: 150000
+        },
+        availablePromptCredits: 500,
+        availableFlowCredits: 100
+      },
+      acceptedLatestTermsOfService: true,
+      ...(userTier === undefined ? {} : { userTier }),
+      ...overrides
+    }
+  };
+}
+
+test("Antigravity user status resolves plan from userTier instead of legacy planInfo.planName", () => {
+  const freeStatus = parseAntigravityUserStatus(
+    antigravityUserStatusPayload({
+      id: "free-tier",
+      name: "Antigravity",
+      description: "Gemini-powered code suggestions and chat in multiple IDEs",
+      isDefault: true
+    })
+  );
+  assert.equal(freeStatus.planName, "Free");
+  assert.equal(freeStatus.email, "user@example.com");
+
+  const proStatus = parseAntigravityUserStatus(
+    antigravityUserStatusPayload({
+      id: "g1-pro-tier",
+      name: "Google AI Pro",
+      description: "Google AI Pro",
+      upgradeSubscriptionUri: "https://antigravity.google/g1-upgrade",
+      upgradeSubscriptionText:
+        "You can upgrade to a Google AI Ultra plan to receive higher rate limits.",
+      upgradeButtonText: "Upgrade to AI Ultra"
+    })
+  );
+  assert.equal(proStatus.planName, "Pro");
+
+  const expectedByTierId = [
+    ["g1-plus-tier", "Plus"],
+    ["g1-ultra-tier", "Ultra"],
+    ["g1-ultra-5x-tier", "Ultra 5x"],
+    ["g1-ultra-20x-tier", "Ultra 20x"],
+    ["gdp-premium-tier", "GDP Premium"],
+    ["standard-tier", "Standard"],
+    ["legacy-tier", "Legacy"],
+    ["enterprise-tier", "Enterprise"],
+    ["gcp-standard-tier", "GCP Standard"],
+    ["gcp-enterprise-tier", "GCP Enterprise"],
+    ["gcp-ge-standard-tier", "Enterprise Standard"],
+    ["gcp-ge-plus-tier", "Enterprise Plus"],
+    ["gcp-ge-ultra-tier", "Enterprise Ultra"],
+    ["ge-workspace-business-standard-tier", "Workspace Standard"],
+    ["agy-business-paygo-tier", "Pay As You Go"]
+  ];
+  for (const [id, expected] of expectedByTierId) {
+    assert.equal(
+      parseAntigravityUserStatus(antigravityUserStatusPayload({ id })).planName,
+      expected
+    );
+  }
+
+  const unmappedStatus = parseAntigravityUserStatus(
+    antigravityUserStatusPayload({
+      id: "custom-org-tier",
+      name: "Custom Org Plan",
+      description: "Custom Org Plan"
+    })
+  );
+  assert.equal(unmappedStatus.planName, "Custom Org Plan");
+
+  const missingTierStatus = parseAntigravityUserStatus(
+    antigravityUserStatusPayload(undefined)
+  );
+  assert.equal(missingTierStatus.planName, null);
+});
+
+test("AntigravityUsageProvider sets dashboard planType and report plan_id from GetUserStatus userTier", async () => {
+  async function runWithUserStatus(userStatusPayload) {
+    const body = JSON.stringify(userStatusPayload);
+    const originalRequest = https.request;
+    https.request = (_options, callback) =>
+      Object.assign(
+        new Writable({
+          write: (_chunk, _encoding, done) => done(),
+          final: (done) => {
+            callback(
+              Object.assign(Readable.from([Buffer.from(body)]), {
+                statusCode: 200
+              })
+            );
+            done();
+          }
+        }),
+        { setTimeout: () => {} }
+      );
+    syncBuiltinESMExports();
+    try {
+      const stats = await new AntigravityUsageProvider({
+        findConnection: async () => ({
+          server: { port: 44321, csrfToken: "test-csrf" },
+          quotaSummary: antigravityQuotaSummaryPayload()
+        }),
+        collectUsage: async () => [
+          {
+            type: "usage",
+            sessionId: "s1",
+            responseId: "r1",
+            timestamp: Date.parse("2026-06-25T12:00:00.000Z"),
+            modelId: "gemini-3-flash-a",
+            input: 100,
+            cacheRead: 10,
+            cacheWrite: 0,
+            output: 20,
+            reasoning: 0
+          }
+        ]
+      }).getStats();
+      const reports = await buildAnonymousUsageReports([stats]);
+      return { stats, reports };
+    } finally {
+      https.request = originalRequest;
+      syncBuiltinESMExports();
+    }
+  }
+
+  const freeResult = await runWithUserStatus(
+    antigravityUserStatusPayload({
+      id: "free-tier",
+      name: "Antigravity",
+      description: "Gemini-powered code suggestions and chat in multiple IDEs",
+      isDefault: true
+    })
+  );
+  assert.deepEqual(freeResult.stats.summary.distinctPlanTypes, ["Free"]);
+  assert.ok(freeResult.stats.primaryLimitWindows.length > 0);
+  for (const row of [
+    ...freeResult.stats.primaryLimitWindows,
+    ...freeResult.stats.secondaryLimitWindows
+  ]) {
+    assert.equal(row.planType, "Free");
+  }
+  assert.ok(freeResult.reports.length > 0);
+  for (const report of freeResult.reports) {
+    assert.equal(report.plan_id, "Free");
+  }
+
+  const proResult = await runWithUserStatus(
+    antigravityUserStatusPayload({
+      id: "g1-pro-tier",
+      name: "Google AI Pro",
+      description: "Google AI Pro"
+    })
+  );
+  assert.deepEqual(proResult.stats.summary.distinctPlanTypes, ["Pro"]);
+  assert.ok(proResult.stats.primaryLimitWindows.length > 0);
+  for (const row of [
+    ...proResult.stats.primaryLimitWindows,
+    ...proResult.stats.secondaryLimitWindows
+  ]) {
+    assert.equal(row.planType, "Pro");
+  }
+  assert.ok(proResult.reports.length > 0);
+  for (const report of proResult.reports) {
+    assert.equal(report.plan_id, "Pro");
+  }
 });
 
 
