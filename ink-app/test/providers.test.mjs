@@ -556,6 +556,16 @@ test("AntigravityUsageProvider parses one normalized usage record", async () => 
   assert.ok(Math.abs(stats.summary.totals.estimatedCredits - 0.41027) < 0.0000001);
 });
 
+test("AntigravityUsageProvider maps Gemini 4 placeholders to their models", async () => {
+  const stats = await new AntigravityUsageProvider({
+    collectUsage: async () => [
+      { type: "usage", sessionId: "s1", responseId: "r1", timestamp: 1782304784564, modelId: "MODEL_PLACEHOLDER_M525", input: 1, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0 }
+    ]
+  }).getStats();
+
+  assert.equal(stats.modelUsage[0].modelId, "gemini-4-hydrogen");
+});
+
 test("AntigravityUsageProvider sums multiple per-response records without deltas", async () => {
   const stats = await new AntigravityUsageProvider({
     collectUsage: async () => [

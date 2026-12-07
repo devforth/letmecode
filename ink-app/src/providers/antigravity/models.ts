@@ -16,6 +16,15 @@ const MODEL_IDS: Record<string, string> = {
   MODEL_PLACEHOLDER_M35: "claude-sonnet-4-6",
   MODEL_PLACEHOLDER_M26: "claude-opus-4-6",
 
+  MODEL_PLACEHOLDER_M525: "gemini-4-hydrogen",
+  MODEL_PLACEHOLDER_M526: "gemini-4-hydrogen",
+  MODEL_PLACEHOLDER_M527: "gemini-4-hydrogen",
+  MODEL_PLACEHOLDER_M528: "gemini-4-hydrogen",
+  MODEL_PLACEHOLDER_M670: "gemini-4-carbon",
+  MODEL_PLACEHOLDER_M536: "gemini-4-neon",
+  MODEL_PLACEHOLDER_M538: "claude-opus-5-5",
+  MODEL_PLACEHOLDER_M539: "claude-sonnet-5-5",
+
   MODEL_OPENAI_GPT_OSS_120B_MEDIUM: "gpt-oss-120b",
 
   "gemini-3-flash-a": "gemini-3-flash",
