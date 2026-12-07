@@ -23,6 +23,7 @@ import {
   buildAnonymousUsagePayload,
   buildAnonymousUsageReports,
   reportAnonymousUsage,
+  reportedUserIdHashes,
   selectReportedWindows
 } from "../dist/reporting.js";
 import {
@@ -3236,6 +3237,7 @@ test("CodexUsageProvider counts the Windows Codex home and never mixes accounts 
       reports.map((report) => [report.userid_hash, report.used_percents]).sort(),
       [[codexUserIdHash("wsl@devforth.io"), 4], [codexUserIdHash("windows@devforth.io"), 7]].sort()
     );
+    assert.deepEqual(reportedUserIdHashes(stats), reports.map((report) => report.userid_hash));
   });
 });
 
@@ -4012,6 +4014,7 @@ test("ClaudeUsageProvider aggregates Claude entrypoints and reports the first li
       stats.analytics.userIdHash,
       createHash("md5").update("Claude-ivan@devforth.io-org-1-Devforth").digest("hex")
     );
+    assert.deepEqual(reportedUserIdHashes(stats), [stats.analytics.userIdHash]);
     await stats.saveLimitBaselines(selectReportedWindows(stats));
     assert.deepEqual(await readClaudeLimitSamplesFile(root), [
       {

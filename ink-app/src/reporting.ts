@@ -83,6 +83,10 @@ export function selectReportedWindows(stats: ProviderStats): PricedLimitWindowRo
   );
 }
 
+export function reportedUserIdHashes(stats: ProviderStats): string[] {
+  return [...new Set(selectReportedWindows(stats).flatMap((window) => windowUserIdHash(stats, window) ?? []))];
+}
+
 function windowUserIdHash(stats: ProviderStats, window: LimitWindowRow): string | null | undefined {
   return window.userIdHash ?? stats.analytics?.userIdHash;
 }

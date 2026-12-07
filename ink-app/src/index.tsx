@@ -12,7 +12,7 @@ import {
   type UsageProviderBase,
   type UsageTotals
 } from "./providers/index.js";
-import { reportAnonymousUsage } from "./reporting.js";
+import { reportAnonymousUsage, reportedUserIdHashes } from "./reporting.js";
 import {
   estimateLimitFullValue,
   resolveMeasuredUsedPercent,
@@ -390,6 +390,7 @@ function App(props: {
         <Text bold color="white" backgroundColor="green">
           {" beta "}
         </Text>
+        <UserIdHashCorner providerStates={sortedProviderStates} />
       </Box>
       <Box>
         <ControlSectionLabel label="Provider" active={selectedControlSection === "provider"} />
@@ -557,6 +558,20 @@ function ViewOption(props: {
     <Box marginRight={2} ref={props.regionRef}>
       <Text wrap="truncate-end" bold={props.active}>
         {optionLabel}
+      </Text>
+    </Box>
+  );
+}
+
+function UserIdHashCorner(props: { providerStates: ProviderLoadState[] }): React.JSX.Element {
+  const hashTails = readyStats(props.providerStates).flatMap((stats) =>
+    reportedUserIdHashes(stats).map((hash) => `${stats.providerId} …${hash.slice(-5)}`)
+  );
+
+  return (
+    <Box flexGrow={1} flexBasis={0} justifyContent="flex-end">
+      <Text color="gray" wrap="truncate-end">
+        {hashTails.join(" · ")}
       </Text>
     </Box>
   );
