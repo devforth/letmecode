@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -9,6 +10,10 @@ import {
 } from "./client.js";
 
 const execFileAsync = promisify(execFile);
+
+// agy runs the server for the CLI and the IDE, language_server for the desktop app.
+const SERVER_BINARIES = new Set(["agy", "language_server"]);
+const CSRF_TOKEN_ENV_PREFIX = "ANTIGRAVITY_SERVER_CSRF_TOKEN=";
 
 type AntigravityProcess = {
     pid: number;
@@ -75,24 +80,17 @@ async function findAntigravityProcesses():
             .then((value) => value.split("\0").filter(Boolean))
             .catch((): string[] => []);
 
-        const command = args.join(" ").toLowerCase();
-
-        if (
-            !command.includes("antigravity") ||
-            !/(language|extension)[_-]server/.test(command)
-        ) {
+        if (!SERVER_BINARIES.has(path.basename(args[0] ?? ""))) {
             continue;
         }
 
-        const inlineToken = args.find((arg) =>
-            arg.startsWith("--csrf_token=")
-        );
-
-        const tokenIndex = args.indexOf("--csrf_token");
-
-        const csrfToken =
-            inlineToken?.slice("--csrf_token=".length) ??
-            (tokenIndex >= 0 ? args[tokenIndex + 1] : undefined);
+        const csrfToken = await fs.promises
+            .readFile(`/proc/${entry}/environ`, "utf8")
+            .then((value) => value
+                .split("\0")
+                .find((variable) => variable.startsWith(CSRF_TOKEN_ENV_PREFIX))
+                ?.slice(CSRF_TOKEN_ENV_PREFIX.length))
+            .catch(() => undefined);
 
         if (!csrfToken) {
             continue;
