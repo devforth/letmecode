@@ -46,6 +46,18 @@ export function normalizeAntigravityModelId(modelId: string): string {
   return currentGeminiModel ?? (modelId || "unknown");
 }
 
+/**
+ * Resolves an Antigravity model id to a canonical model id, preferring the live
+ * model catalog from GetUserStatus (which maps the per-release opaque
+ * MODEL_PLACEHOLDER_* ids to real models) and falling back to the static map.
+ */
+export function resolveAntigravityModelId(
+  rawModelId: string,
+  catalog?: ReadonlyMap<string, string>
+): string {
+  return catalog?.get(rawModelId) ?? normalizeAntigravityModelId(rawModelId);
+}
+
 export function antigravityModelScope(rawModelId: string): AntigravityModelScope {
   const modelId = normalizeAntigravityModelId(rawModelId);
 
