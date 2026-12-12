@@ -336,14 +336,21 @@ function claudeAssistantEvent({
   });
 }
 
-function claudeSessionOwner(sessionId = "claude-session-1", account = claudeAccount) {
-  return JSON.stringify({
-    type: "session-owner",
-    accountUuid: account.accountUuid,
-    organizationUuid: account.organizationUuid,
-    via: "oauth",
-    sessionId
-  });
+function claudeSessionStart(sessionId = "claude-session-1", account = claudeAccount) {
+  return [
+    JSON.stringify({
+      type: "session-owner",
+      accountUuid: account.accountUuid,
+      organizationUuid: account.organizationUuid,
+      via: "oauth",
+      sessionId
+    }),
+    claudeCredentialOrg(account.organizationUuid, sessionId)
+  ].join("\n");
+}
+
+function claudeCredentialOrg(organizationUuid, sessionId = "claude-session-1") {
+  return JSON.stringify({ type: "attachment", sessionId, attachment: { type: "credential_org", organizationUuid } });
 }
 
 function claudeUsageOutput(...limits) {
@@ -3770,7 +3777,7 @@ test("ClaudeUsageProvider reports standard and fast usage of each model apart", 
         speed
       });
     await writeClaudeSession(root, "sample-project/speeds.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       turn("opus-standard", "claude-opus-5-5", "standard"),
       turn("opus-fast", "claude-opus-5-5", "fast"),
       turn("fable-fast", "claude-fable-5-2", "fast")
@@ -3810,7 +3817,7 @@ test("ClaudeUsageProvider withholds a limit window with an unpriced speed and ke
         outputTokens: 10_000,
         speed
       });
-    const lines = [claudeSessionOwner(), event("00", "claude-opus-5-5", "standard")];
+    const lines = [claudeSessionStart(), event("00", "claude-opus-5-5", "standard")];
     await writeClaudeSession(root, "sample-project/speeds.jsonl", lines);
     await sampleClaudeWeek(root, 40, resetsAt, "2026-12-04T10:01:00.000Z");
 
@@ -4109,7 +4116,7 @@ test("ClaudeUsageProvider aggregates Claude entrypoints and reports the first li
   await withTempRoot(async (root) => {
     await writeClaudeAccount(root, { organizationRateLimitTier: "default_claude_max_1x" });
     await writeClaudeSession(root, "sample-project/mixed-entrypoints.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T08:00:00.000Z",
         requestId: "req-vscode-session",
@@ -4216,7 +4223,7 @@ test("ClaudeUsageProvider pairs a later sample with the usage since the previous
   await withTempRoot(async (root) => {
     await writeClaudeAccount(root);
     const sessionLines = [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-12-04T09:00:00.000Z",
         requestId: "req-before",
@@ -4264,7 +4271,7 @@ test("ClaudeUsageProvider holds the baseline on equal samples and skips growth w
     await writeClaudeAccount(root);
     const resetsAt = "2026-12-08T23:00:00+00:00";
     await writeClaudeSession(root, "sample-project/baseline.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-12-04T10:05:00.000Z",
         requestId: "req-held",
@@ -4300,7 +4307,7 @@ test("ClaudeUsageProvider pairs live windows only with sessions of the current a
   await withTempRoot(async (root) => {
     await writeClaudeAccount(root, { organizationType: "claude_max", userRateLimitTier: "default_claude_max_20x" });
     await writeClaudeSession(root, "sample-project/current.jsonl", [
-      claudeSessionOwner("current-session"),
+      claudeSessionStart("current-session"),
       claudeAssistantEvent({
         sessionId: "current-session",
         timestamp: "2026-06-25T08:00:00.000Z",
@@ -4312,7 +4319,7 @@ test("ClaudeUsageProvider pairs live windows only with sessions of the current a
       })
     ]);
     await writeClaudeSession(root, "sample-project/other.jsonl", [
-      claudeSessionOwner("other-session", { accountUuid: "account-2", organizationUuid: "org-2" }),
+      claudeSessionStart("other-session", { accountUuid: "account-2", organizationUuid: "org-2" }),
       claudeAssistantEvent({
         sessionId: "other-session",
         timestamp: "2026-06-25T08:10:00.000Z",
@@ -4347,11 +4354,50 @@ test("ClaudeUsageProvider pairs live windows only with sessions of the current a
   });
 });
 
+test("ClaudeUsageProvider attributes live window events only to the credential org of each request", async () => {
+  await withTempRoot(async (root) => {
+    await writeClaudeAccount(root);
+    const switchedEvent = (requestId, timestamp, inputTokens) =>
+      claudeAssistantEvent({ timestamp, requestId, messageId: `msg-${requestId}`, model: "claude-sonnet-5", inputTokens, outputTokens: 1 });
+    await writeClaudeSession(root, "sample-project/switched.jsonl", [
+      claudeSessionStart(undefined, { accountUuid: "account-1", organizationUuid: "org-0" }),
+      switchedEvent("req-old-org", "2026-06-25T08:00:00.000Z", 100),
+      claudeCredentialOrg("org-1"),
+      switchedEvent("req-new-org", "2026-06-25T09:00:00.000Z", 40)
+    ]);
+    await writeClaudeSession(root, "sample-project/switched/subagents/agent-1.jsonl", [
+      claudeCredentialOrg("org-1"),
+      switchedEvent("req-new-org-agent", "2026-06-25T09:30:00.000Z", 20)
+    ]);
+    await writeClaudeSession(root, "sample-project/no-credential-org.jsonl", [
+      JSON.stringify({ type: "session-owner", sessionId: "no-org-session", ...claudeAccount }),
+      claudeAssistantEvent({
+        sessionId: "no-org-session",
+        timestamp: "2026-06-25T09:40:00.000Z",
+        requestId: "req-no-org",
+        messageId: "msg-no-org",
+        model: "claude-sonnet-5",
+        inputTokens: 80,
+        outputTokens: 1
+      })
+    ]);
+
+    const stats = await new ClaudeUsageProvider({
+      root,
+      readUsageCommandOutput: claudeUsageOutput(claudeLimit("session", 30, "2026-06-25T12:30:00+00:00")),
+      now: () => new Date("2026-06-25T10:00:00.000Z")
+    }).getStats();
+
+    assert.equal(stats.summary.totals.inputTokens, 240);
+    assert.equal(stats.primaryLimitWindows[0].totals.inputTokens, 60);
+  });
+});
+
 test("ClaudeUsageProvider tracks model-scoped weekly windows separately from the all-models week", async () => {
   await withTempRoot(async (root) => {
     await writeClaudeAccount(root);
     await writeClaudeSession(root, "sample-project/scoped-week.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-06-28T08:00:00.000Z",
         requestId: "req-fable-week",
@@ -4402,7 +4448,7 @@ test("ClaudeUsageProvider tracks model-scoped weekly windows separately from the
 test("ClaudeUsageProvider skips live windows and the user hash without a Claude account", async () => {
   await withTempRoot(async (root) => {
     await writeClaudeSession(root, "sample-project/no-account.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T08:00:00.000Z",
         requestId: "req-no-account",
@@ -4498,7 +4544,7 @@ test("ClaudeUsageProvider traces Linux Claude limits from shared Claude transcri
     const sessionsRoot = path.join(root, ".config", "claude", "projects");
     await writeClaudeAccount(root);
     await writeClaudeSessionAt(sessionsRoot, "ubuntu-cli/session.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T18:00:00.000Z",
         requestId: "req-linux-vscode-only",
@@ -4533,7 +4579,7 @@ test("ClaudeUsageProvider traces Linux Claude limits from shared Claude transcri
 
     const combinedLogs = logs.join("\n");
     assert.equal(combinedLogs.includes(`[Claude] Session root candidate ~/.config/claude/projects -> ${sessionsRoot} (exists).`), true);
-    assert.equal(combinedLogs.includes(`[Claude] Session file ${path.join(sessionsRoot, "ubuntu-cli", "session.jsonl")}: lines=2 malformed=0 assistantUsageEvents=1 entrypoints=claude-vscode:1`), true);
+    assert.equal(combinedLogs.includes(`[Claude] Session file ${path.join(sessionsRoot, "ubuntu-cli", "session.jsonl")}: lines=3 malformed=0 assistantUsageEvents=1 entrypoints=claude-vscode:1`), true);
     assert.equal(combinedLogs.includes("[Claude] Plan team|default_claude_max_5x usage limits: "), true);
     assert.equal(combinedLogs.includes("[Claude] Live window session: 0% -> 44% pairedFrom=2026-06-25T15:00:00Z events=1"), true);
   });
@@ -4569,7 +4615,7 @@ test("ClaudeUsageProvider aggregates generic cli Linux sessions regardless of ID
   await withTempRoot(async (root) => {
     await writeClaudeAccount(root);
     await writeClaudeSession(root, "sample-project/linux-cli-terminal.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-06-25T08:00:00.000Z",
         requestId: "req-linux-cli-terminal",
@@ -4581,6 +4627,7 @@ test("ClaudeUsageProvider aggregates generic cli Linux sessions regardless of ID
       })
     ]);
     await writeClaudeSession(root, "sample-project/linux-cli-vscode.jsonl", [
+      claudeCredentialOrg(claudeAccount.organizationUuid),
       claudeOpenedFileInIdeAttachment({
         timestamp: "2026-06-25T08:59:00.000Z",
         sessionId: "claude-session-1"
@@ -4600,6 +4647,7 @@ test("ClaudeUsageProvider aggregates generic cli Linux sessions regardless of ID
       })
     ]);
     await writeClaudeSession(root, "sample-project/linux-cli-vscode/subagents/agent-1.jsonl", [
+      claudeCredentialOrg(claudeAccount.organizationUuid),
       claudeAssistantEvent({
         timestamp: "2026-06-25T09:10:00.000Z",
         requestId: "req-linux-cli-vscode-subagent",
@@ -5412,7 +5460,7 @@ test("ClaudeUsageProvider keeps the baseline until the report is posted", async 
         inputTokens,
         outputTokens: 0
       });
-    const lines = [claudeSessionOwner(), event("00", 1_000_000)];
+    const lines = [claudeSessionStart(), event("00", 1_000_000)];
     await writeClaudeSession(root, "sample-project/posted.jsonl", lines);
     await sampleClaudeWeek(root, 98.4, resetsAt, "2026-12-04T10:01:00.000Z");
 
@@ -5450,16 +5498,16 @@ test("ClaudeUsageProvider counts every local root but only sessions proven to be
         outputTokens: 0
       });
     await writeClaudeAccount(root);
-    await writeClaudeSession(root, "wsl-project/wsl.jsonl", [claudeSessionOwner("wsl"), event("wsl", "wsl", 100)]);
-    await writeClaudeSession(windowsHome, "windows-project/same.jsonl", [claudeSessionOwner("same"), event("same", "same", 200)]);
+    await writeClaudeSession(root, "wsl-project/wsl.jsonl", [claudeSessionStart("wsl"), event("wsl", "wsl", 100)]);
+    await writeClaudeSession(windowsHome, "windows-project/same.jsonl", [claudeSessionStart("same"), event("same", "same", 200)]);
     await writeClaudeSession(windowsHome, "windows-project/other.jsonl", [
-      claudeSessionOwner("other", otherAccount),
+      claudeSessionStart("other", otherAccount),
       event("other", "other", 400)
     ]);
     await writeClaudeSession(windowsHome, "windows-project/switched.jsonl", [
-      claudeSessionOwner("switched"),
+      claudeSessionStart("switched"),
       event("switched", "switched-before", 10),
-      claudeSessionOwner("switched", otherAccount),
+      claudeSessionStart("switched", otherAccount),
       event("switched", "switched-after", 20)
     ]);
     await writeClaudeSession(windowsHome, "windows-project/switched/subagents/agent-1.jsonl", [
@@ -5562,7 +5610,7 @@ test("ClaudeUsageProvider attaches whitelisted get_usage numbers and the credits
       "utf8"
     );
     await writeClaudeSession(root, "sample-project/metadata.jsonl", [
-      claudeSessionOwner(),
+      claudeSessionStart(),
       claudeAssistantEvent({
         timestamp: "2026-12-04T09:00:00.000Z",
         requestId: "req-metadata",

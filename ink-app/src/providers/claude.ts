@@ -137,7 +137,8 @@ type ClaudeUsageControlResponse = {
 
 type ParsedUsageEvent = {
   sessionId: string;
-  ownerKey: string | undefined;
+  accountUuid: string | undefined;
+  organizationUuid: string | undefined;
   entrypoint: string;
   usageKeys: string[];
   usageSignature: string;
@@ -385,7 +386,10 @@ export class ClaudeUsageProvider extends UsageProviderBase {
   }): Promise<{ windows: LiveLimitWindow[]; metadata: Record<string, unknown> }> {
     const rateLimits = parseClaudeRateLimits(await this.readUsageCommandOutput(options.traceLogger));
     const ownersBySessionId = groupSessionOwners(options.parsedSessionFiles);
-    const ownerKeys = options.selectedEvents.map((event) => event.ownerKey ?? uniqueSessionOwner(ownersBySessionId, event.sessionId));
+    const ownerKeys = options.selectedEvents.map((event) => {
+      const accountUuid = event.accountUuid ?? uniqueSessionOwner(ownersBySessionId, event.sessionId);
+      return accountUuid && event.organizationUuid && claudeAccountKey({ accountUuid, organizationUuid: event.organizationUuid });
+    });
     const accountEvents = options.selectedEvents.filter((_, index) => ownerKeys[index] === options.accountKey);
     const unownedEvents = ownerKeys.filter((ownerKey) => ownerKey === undefined).length;
     traceClaude(
@@ -655,7 +659,8 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
   let malformedLines = 0;
   const events: ParsedUsageEvent[] = [];
   const owners: Array<[string, string]> = [];
-  let ownerKey: string | undefined;
+  let accountUuid: string | undefined;
+  let organizationUuid: string | undefined;
 
   for await (const line of lineReader) {
     linesRead += 1;
@@ -672,8 +677,14 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
     }
 
     if (payloadObject.type === "session-owner") {
-      ownerKey = claudeAccountKey(payloadObject as ClaudeSessionOwner);
-      owners.push([String(payloadObject.sessionId), ownerKey]);
+      accountUuid = String(payloadObject.accountUuid);
+      owners.push([String(payloadObject.sessionId), accountUuid]);
+      continue;
+    }
+
+    const attachment = asRecord(payloadObject.attachment);
+    if (attachment?.type === "credential_org") {
+      organizationUuid = String(attachment.organizationUuid);
       continue;
     }
 
@@ -696,7 +707,8 @@ async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFi
     const usageSignature = buildUsageSignature(sessionId, modelId, normalizedUsage);
     events.push({
       sessionId,
-      ownerKey,
+      accountUuid,
+      organizationUuid,
       entrypoint,
       usageKeys,
       usageSignature,
@@ -803,7 +815,8 @@ function mergeParsedUsageEvents(previous: ParsedUsageEvent, next: ParsedUsageEve
 
   return {
     sessionId: previous.sessionId,
-    ownerKey: primaryEvent.ownerKey ?? otherEvent.ownerKey,
+    accountUuid: primaryEvent.accountUuid ?? otherEvent.accountUuid,
+    organizationUuid: primaryEvent.organizationUuid ?? otherEvent.organizationUuid,
     entrypoint: latestEvent.entrypoint || previous.entrypoint || next.entrypoint,
     usageKeys: [...new Set([...previous.usageKeys, ...next.usageKeys])],
     usageSignature: buildUsageSignature(previous.sessionId, modelId, usage),
@@ -911,8 +924,8 @@ async function readClaudeConfig(root: string): Promise<ClaudeConfig | null> {
 
 function groupSessionOwners(files: ParsedClaudeSessionFile[]): Map<string, Set<string>> {
   const ownersBySessionId = new Map<string, Set<string>>();
-  for (const [sessionId, ownerKey] of files.flatMap((file) => file.owners)) {
-    ownersBySessionId.set(sessionId, (ownersBySessionId.get(sessionId) ?? new Set()).add(ownerKey));
+  for (const [sessionId, accountUuid] of files.flatMap((file) => file.owners)) {
+    ownersBySessionId.set(sessionId, (ownersBySessionId.get(sessionId) ?? new Set()).add(accountUuid));
   }
   return ownersBySessionId;
 }
