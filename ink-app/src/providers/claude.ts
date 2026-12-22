@@ -18,6 +18,7 @@ import {
   type UsageTotals
 } from "./contract.js";
 import { asRecord, numberOrZero } from "./limits.js";
+import { readFileChunks } from "./file-chunks.js";
 import { readJsonlLines } from "./jsonl-lines.js";
 import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import { buildUserIdHash, normalizeAnalyticsAgentName } from "./analytics-identity.js";
@@ -653,7 +654,7 @@ async function loadParsedClaudeSessionFiles(
 }
 
 async function parseSessionFile(filePath: string): Promise<ParsedClaudeSessionFile> {
-  const lineReader = readJsonlLines(fs.createReadStream(filePath));
+  const lineReader = readJsonlLines(readFileChunks(filePath));
 
   let linesRead = 0;
   let malformedLines = 0;

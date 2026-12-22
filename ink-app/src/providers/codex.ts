@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buffer } from "node:stream/consumers";
 import zlib from "node:zlib";
 import {
   UsageProviderBase,
@@ -22,6 +23,7 @@ import {
   numberOrZero
 } from "./limits.js";
 import { normalizeAnalyticsAgentName } from "./analytics-identity.js";
+import { readFileChunks } from "./file-chunks.js";
 import { readJsonlLines } from "./jsonl-lines.js";
 import { readLocalHomes, type ReadWindowsHome } from "./local-homes.js";
 import {
@@ -524,11 +526,11 @@ async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
 }
 
 function readSessionLines(filePath: string): AsyncGenerator<string> {
-  return readJsonlLines(filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? readZstdFrames(filePath) : fs.createReadStream(filePath));
+  return readJsonlLines(filePath.endsWith(COMPRESSED_ROLLOUT_SUFFIX) ? readZstdFrames(filePath) : readFileChunks(filePath));
 }
 
 async function* readZstdFrames(filePath: string): AsyncGenerator<Buffer> {
-  const compressed = await fs.promises.readFile(filePath);
+  const compressed = await buffer(readFileChunks(filePath));
   try {
     for (let offset = 0; offset < compressed.length; ) {
       const decompressor = zlib.createZstdDecompress();

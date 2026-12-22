@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import nodeFs from "node:fs";
 import fs from "node:fs/promises";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
@@ -3549,6 +3550,35 @@ test("CodexUsageProvider reads every frame of a multi-frame zstd rollout", async
 
     assert.equal(stats.summary.linesRead, 5);
     assert.equal(stats.summary.totals.inputTokens, 3_000);
+  });
+});
+
+test("CodexUsageProvider rereads the rest of a rollout in smaller chunks when a read runs out of memory", async (t) => {
+  await withTempRoot(async (root) => {
+    const usage = (inputTokens) => ({ input_tokens: inputTokens, cached_input_tokens: 0, output_tokens: 0, total_tokens: inputTokens });
+    const rollout = (inputTokens) => [
+      turnContext("gpt-6-astra"),
+      tokenEvent({ timestamp: "2026-11-20T09:00:00.000Z", total: usage(inputTokens), last: usage(inputTokens) })
+    ];
+    await writeSession(root, "2026/11/20/rollout-plain.jsonl", rollout(1_000));
+    await writeSession(root, "2026/11/20/rollout-cold.jsonl.zst", rollout(200));
+    const { createReadStream } = nodeFs;
+    let smallestFailingChunk = 16 * 1024;
+    t.mock.method(nodeFs, "createReadStream", (filePath, { start, highWaterMark }) =>
+      highWaterMark < smallestFailingChunk
+        ? createReadStream(filePath, { start, highWaterMark })
+        : Readable.from((async function* () {
+            yield* createReadStream(filePath, { start, end: start + 9 });
+            throw Object.assign(new Error("ENOMEM: not enough memory, read"), { code: "ENOMEM" });
+          })())
+    );
+
+    const stats = await new CodexUsageProvider({ root }).getStats();
+    assert.equal(stats.summary.filesScanned, 2);
+    assert.equal(stats.summary.totals.inputTokens, 1_200);
+
+    smallestFailingChunk = 0;
+    await assert.rejects(new CodexUsageProvider({ root }).getStats(), { code: "ENOMEM" });
   });
 });
 

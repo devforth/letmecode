@@ -1,5 +1,5 @@
-import fs from "node:fs";
 
+import { readFileChunks } from "../../file-chunks.js";
 import { readJsonlLines } from "../../jsonl-lines.js";
 import { asRecord } from "../../limits.js";
 import type { UsageValueStatus } from "../../contract.js";
@@ -109,7 +109,7 @@ async function readJsonlFile(
   onLine: (payload: unknown, lineNumber: number) => void
 ): Promise<void> {
   let lineNumber = 0;
-  for await (const line of readJsonlLines(fs.createReadStream(file.path))) {
+  for await (const line of readJsonlLines(readFileChunks(file.path))) {
     lineNumber += 1;
     if (!line.trim()) {
       continue;
