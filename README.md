@@ -48,7 +48,7 @@ Grok Build plan usage is read with `grok usage --json` from `~/.grok/bin/grok`, 
 npx -y -p letmecode@latest letmecode-usage --from 2026-12-24T00:00:00Z --to 2026-12-25T00:00:00Z
 ```
 
-Prints a JSON array with one entry per Claude or Codex request from `--from` up to, but not including, `--to`: time, agent, model, tokens and the API-equivalent cost (`null` when the model has no price). It only asks the pricing API for model prices: it sends no usage report and does not read plan limits.
+Prints a JSON array with one entry per Claude or Codex request from `--from` up to, but not including, `--to`: time, agent, model, tokens and the API-equivalent cost (`null` when the model has no price). It only asks the pricing API for model prices: it sends no usage report and does not read plan limits. If the pricing API is unavailable, it exits with code 1. Under WSL it reads only the WSL logs: run it on Windows for the Windows ones.
 
 ## Providers
 

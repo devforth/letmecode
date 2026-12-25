@@ -20,6 +20,7 @@ async function main() {
   const { events, warnings } = await getUsage({ from, to });
   for (const warning of warnings) {
     console.error(warning);
+    process.exitCode = 1;
   }
   process.stdout.write(`${JSON.stringify(events)}\n`);
 }

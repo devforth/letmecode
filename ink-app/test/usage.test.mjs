@@ -206,10 +206,14 @@ test("letmecode-usage prints only JSON to stdout and leaves the home folder as i
     });
 
     const result = run("--from", "2026-12-24T00:00:00Z", "--to", "2026-12-25T00:00:00Z");
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 1);
     assert.deepEqual(JSON.parse(result.stdout).map(({ time, costUsd }) => [time, costUsd]), [["2026-12-24T10:00:00.000Z", null]]);
     assert.match(result.stderr, /Model pricing API is unavailable/);
     assert.deepEqual(await fs.readdir(root), [".claude"]);
+
+    const withoutRequests = run("--from", "2026-12-25T00:00:00Z", "--to", "2026-12-26T00:00:00Z");
+    assert.equal(withoutRequests.status, 0, withoutRequests.stderr);
+    assert.equal(withoutRequests.stdout, "[]\n");
 
     const withoutTo = run("--from", "2026-12-24T00:00:00Z");
     assert.equal(withoutTo.status, 1);

@@ -18,7 +18,6 @@ import {
   walkSessionFiles
 } from "./providers/codex.js";
 import type { UsageTotals } from "./providers/contract.js";
-import { readLocalHomes, readWslWindowsHome } from "./providers/local-homes.js";
 import { fetchModelPricing, type ModelPricing, type ModelPricingSource } from "./providers/pricing.js";
 
 const CREDITS_PER_USD = 100;
@@ -41,7 +40,6 @@ export type UsageOptions = {
 };
 
 type UsagePeriod = {
-  homes: string[];
   root: string;
   isInPeriod: (timeMs: number) => boolean;
   warnings: string[];
@@ -50,7 +48,6 @@ type UsagePeriod = {
 export async function getUsage({ from, to, root = os.homedir() }: UsageOptions): Promise<{ events: UsageEvent[]; warnings: string[] }> {
   const warnings: string[] = [];
   const period: UsagePeriod = {
-    homes: await readLocalHomes(root, readWslWindowsHome, warnings, "agent sessions"),
     root,
     isInPeriod: (timeMs) => timeMs >= from.getTime() && timeMs < to.getTime(),
     warnings
@@ -59,9 +56,9 @@ export async function getUsage({ from, to, root = os.homedir() }: UsageOptions):
   return { events: events.sort((left, right) => left.time.localeCompare(right.time)), warnings };
 }
 
-async function readClaudeUsage({ homes, isInPeriod, warnings }: UsagePeriod): Promise<UsageEvent[]> {
+async function readClaudeUsage({ root, isInPeriod, warnings }: UsagePeriod): Promise<UsageEvent[]> {
   const parsedEvents = createParsedUsageEventAccumulator();
-  for (const { rootPath } of await resolveClaudeSessionsRoots(homes)) {
+  for (const { rootPath } of await resolveClaudeSessionsRoots([root])) {
     for (const file of await loadParsedClaudeSessionFiles(rootPath)) {
       for (const event of file.events) {
         recordParsedUsageEvent(parsedEvents, event);
@@ -77,14 +74,12 @@ async function readClaudeUsage({ homes, isInPeriod, warnings }: UsagePeriod): Pr
   });
 }
 
-async function readCodexUsage({ homes, root, isInPeriod, warnings }: UsagePeriod): Promise<UsageEvent[]> {
+async function readCodexUsage({ root, isInPeriod, warnings }: UsagePeriod): Promise<UsageEvent[]> {
   const sessionFileCopies = new Map<string, string[]>();
-  for (const home of homes) {
-    for (const directory of ["sessions", "archived_sessions"]) {
-      for await (const file of walkSessionFiles(path.join(home, ".codex", directory))) {
-        const sessionFileId = path.basename(file, ".zst");
-        sessionFileCopies.set(sessionFileId, [...(sessionFileCopies.get(sessionFileId) ?? []), file]);
-      }
+  for (const directory of ["sessions", "archived_sessions"]) {
+    for await (const file of walkSessionFiles(path.join(root, ".codex", directory))) {
+      const sessionFileId = path.basename(file, ".zst");
+      sessionFileCopies.set(sessionFileId, [...(sessionFileCopies.get(sessionFileId) ?? []), file]);
     }
   }
 
