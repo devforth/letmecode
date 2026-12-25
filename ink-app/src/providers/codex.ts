@@ -243,7 +243,7 @@ export class CodexUsageProvider extends UsageProviderBase {
   }
 }
 
-async function readCodexModelMetadata(root: string): Promise<Map<string, CodexModelMetadata>> {
+export async function readCodexModelMetadata(root: string): Promise<Map<string, CodexModelMetadata>> {
   const modelsCachePath = path.join(root, ".codex", "models_cache.json");
 
   let fileText: string;
@@ -408,7 +408,7 @@ function creditsFor(
   return credits === undefined || priceMultiplier === null ? undefined : credits * priceMultiplier;
 }
 
-function eventPriceMultiplier(
+export function eventPriceMultiplier(
   event: CodexUsageEvent,
   planType: string | undefined,
   pricing: Map<string, ModelPricing>
@@ -423,7 +423,7 @@ function eventPriceMultiplier(
       });
 }
 
-function pricingModelId(modelId: string): string {
+export function pricingModelId(modelId: string): string {
   return (
     modelId === "gpt-5.6"
       ? "gpt-5.6-sol"
@@ -465,7 +465,7 @@ function resolveCodexInputBreakdown(usage: RawUsage): {
   };
 }
 
-function createUsageTotalsForModel(
+export function createUsageTotalsForModel(
   modelId: string,
   usage: RawUsage,
   knownModels: Map<string, CodexModelMetadata>,
@@ -506,7 +506,7 @@ function isSessionFile(name: string, siblingNames: Set<string>): boolean {
   return plainName.endsWith(ROLLOUT_SUFFIX) && (plainName === name || !siblingNames.has(plainName));
 }
 
-async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
+export async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(directory, { withFileTypes: true });
@@ -542,7 +542,7 @@ async function* readZstdFrames(filePath: string): AsyncGenerator<Buffer> {
   }
 }
 
-async function parseSessionFile(
+export async function parseSessionFile(
   filePath: string
 ): Promise<{ events: CodexUsageEvent[]; linesRead: number; tokenEvents: number; malformedLines: number }> {
   const lineReader = readSessionLines(filePath);
@@ -731,7 +731,7 @@ async function parseSessionFile(
   return { events, linesRead, tokenEvents, malformedLines };
 }
 
-function hasCountedRawUsage(usage: RawUsage): boolean {
+export function hasCountedRawUsage(usage: RawUsage): boolean {
   return (
     usage.inputTokens > 0 ||
     usage.cachedInputTokens > 0 ||

@@ -42,6 +42,14 @@ Codex usage is read from the session rollouts of `~/.codex` and, under WSL, of t
 
 Grok Build plan usage is read with `grok usage --json` from `~/.grok/bin/grok`, and tokens from the `usage.json` of each session in `~/.grok/agent-host/sessions`. Under WSL, the Windows user's Grok Build sessions are counted too.
 
+## Usage as JSON
+
+```bash
+npx -y -p letmecode@latest letmecode-usage --from 2026-12-24T00:00:00Z --to 2026-12-25T00:00:00Z
+```
+
+Prints a JSON array with one entry per Claude or Codex request from `--from` up to, but not including, `--to`: time, agent, model, tokens and the API-equivalent cost (`null` when the model has no price). It only asks the pricing API for model prices: it sends no usage report and does not read plan limits.
+
 ## Providers
 
 - Codex

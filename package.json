@@ -8,7 +8,8 @@
   "type": "commonjs",
   "main": "./dist/index.js",
   "bin": {
-    "letmecode": "./bin/letmecode.js"
+    "letmecode": "./bin/letmecode.js",
+    "letmecode-usage": "./bin/letmecode-usage.js"
   },
   "repository": {
     "type": "git",
