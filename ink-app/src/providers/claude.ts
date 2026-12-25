@@ -461,7 +461,7 @@ function creditsFor(
   );
 }
 
-function speedPriceMultiplier(pricing: ModelPricing | undefined, { usage, timestampMs }: ParsedUsageEvent): number | null {
+export function speedPriceMultiplier(pricing: ModelPricing | undefined, { usage, timestampMs }: ParsedUsageEvent): number | null {
   return usage.speed === STANDARD_SERVICE_TIER
     ? 1
     : serviceTierPriceMultiplier(pricing, {
@@ -475,7 +475,7 @@ function speedPriceMultiplier(pricing: ModelPricing | undefined, { usage, timest
       });
 }
 
-function usageToTotals(
+export function usageToTotals(
   modelId: string,
   usage: ClaudeUsage,
   pricing: ReadonlyMap<string, ModelPricing> = EMPTY_MODEL_PRICING,
@@ -517,7 +517,7 @@ function isSessionFile(filePath: string): boolean {
   return filePath.endsWith(".jsonl");
 }
 
-async function resolveClaudeSessionsRoots(
+export async function resolveClaudeSessionsRoots(
   homes: string[],
   traceLogger?: ProviderTraceLogger
 ): Promise<ClaudeSessionsRootCandidate[]> {
@@ -636,7 +636,7 @@ async function* walkSessionFiles(directory: string): AsyncGenerator<string> {
   }
 }
 
-async function loadParsedClaudeSessionFiles(
+export async function loadParsedClaudeSessionFiles(
   sessionsRoot: string,
   traceLogger?: ProviderTraceLogger
 ): Promise<ParsedClaudeSessionFile[]> {
@@ -767,7 +767,7 @@ function buildUsageSignature(sessionId: string, modelId: string, usage: ClaudeUs
   ].join("|");
 }
 
-function createParsedUsageEventAccumulator(): ParsedUsageEventAccumulator {
+export function createParsedUsageEventAccumulator():ParsedUsageEventAccumulator {
   return {
     keyedEvents: new Map<string, ParsedUsageEvent>(),
     duplicateUsageKeys: 0,
@@ -775,7 +775,7 @@ function createParsedUsageEventAccumulator(): ParsedUsageEventAccumulator {
   };
 }
 
-function recordParsedUsageEvent(parsedEvents: ParsedUsageEventAccumulator, event: ParsedUsageEvent): void {
+export function recordParsedUsageEvent(parsedEvents:ParsedUsageEventAccumulator, event: ParsedUsageEvent): void {
   const previousMatches = [...new Set(
     event.usageKeys
       .map((usageKey) => parsedEvents.keyedEvents.get(usageKey))
